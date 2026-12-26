@@ -1,0 +1,171 @@
+const std = @import("std");
+const test_support = @import("test_support.zig");
+
+pub const Staging = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+
+    pub fn init(io: std.Io, root_path: []const u8) !Staging {
+        const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{});
+        return .{ .io = io, .dir = dir };
+    }
+
+    pub fn deinit(self: *Staging) void {
+        self.dir.close(self.io);
+    }
+
+    /// Reads up to `buffer.len` bytes at `offset` into `buffer`.
+    /// `buffer` is zero-filled before reading; a missing blob yields 0.
+    pub fn readAt(self: *Staging, version_id: u64, offset: u64, buffer: []u8) !usize {
+        @memset(buffer, 0);
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        var file = self.dir.openFile(self.io, name, .{ .mode = .read_only }) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+        defer file.close(self.io);
+        return try file.readPositionalAll(self.io, buffer, offset);
+    }
+
+    pub fn writeAt(self: *Staging, version_id: u64, offset: u64, bytes: []const u8) !void {
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        var file = try self.dir.createFile(self.io, name, .{ .truncate = false, .read = true });
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, bytes, offset);
+    }
+
+    pub fn truncate(self: *Staging, version_id: u64, new_size: u64) !void {
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        var file = self.dir.openFile(self.io, name, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (new_size == 0) return;
+                break :blk try self.dir.createFile(self.io, name, .{ .truncate = false, .read = true });
+            },
+            else => return err,
+        };
+        defer file.close(self.io);
+        try file.setLength(self.io, new_size);
+    }
+
+    pub fn remove(self: *Staging, version_id: u64) !void {
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        self.dir.deleteFile(self.io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
+    pub fn size(self: *Staging, version_id: u64) !u64 {
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        const stat = self.dir.statFile(self.io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+        return stat.size;
+    }
+
+    pub fn sync(self: *Staging, version_id: u64) !void {
+        var name_buf: [32]u8 = undefined;
+        const name = try blobName(version_id, &name_buf);
+        var file = self.dir.openFile(self.io, name, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer file.close(self.io);
+        try file.sync(self.io);
+    }
+};
+
+fn blobName(version_id: u64, buf: *[32]u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{d}", .{version_id});
+}
+
+test "staging: positional round-trip, holes, and missing blobs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "stage");
+    defer alloc.free(root);
+
+    var stage = try Staging.init(std.testing.io, root);
+    defer stage.deinit();
+
+    try stage.writeAt(7, 0, "hello");
+    try stage.writeAt(7, 5, " world");
+    try std.testing.expectEqual(@as(u64, 11), try stage.size(7));
+
+    var buf: [16]u8 = @splat(0xff);
+    try std.testing.expectEqual(@as(usize, 5), try stage.readAt(7, 6, buf[0..5]));
+    try std.testing.expectEqualStrings("world", buf[0..5]);
+
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 0), try stage.readAt(7, 100, buf[0..4]));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, buf[0..4]);
+
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 0), try stage.readAt(99, 0, buf[0..4]));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, buf[0..4]);
+
+    // Sparse write creates a hole of zeroes before the written bytes.
+    try stage.writeAt(8, 10, "z");
+    try std.testing.expectEqual(@as(u64, 11), try stage.size(8));
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 10), try stage.readAt(8, 0, buf[0..10]));
+    const ten_zeroes: [10]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &ten_zeroes, buf[0..10]);
+    try std.testing.expectEqual(@as(usize, 1), try stage.readAt(8, 10, buf[0..1]));
+    try std.testing.expectEqual(@as(u8, 'z'), buf[0]);
+
+    try stage.sync(7);
+    try stage.sync(99);
+}
+
+test "staging: truncate grows sparse and shrinks, remove deletes blob" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "stage");
+    defer alloc.free(root);
+
+    var stage = try Staging.init(std.testing.io, root);
+    defer stage.deinit();
+
+    try stage.writeAt(1, 0, "abcdef");
+    try stage.truncate(1, 3);
+    try std.testing.expectEqual(@as(u64, 3), try stage.size(1));
+    var buf: [16]u8 = @splat(0xff);
+    try std.testing.expectEqual(@as(usize, 3), try stage.readAt(1, 0, buf[0..3]));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+
+    try stage.truncate(1, 10);
+    try std.testing.expectEqual(@as(u64, 10), try stage.size(1));
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 10), try stage.readAt(1, 0, buf[0..10]));
+    const shrunk: [10]u8 = .{ 'a', 'b', 'c', 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualSlices(u8, &shrunk, buf[0..10]);
+
+    try stage.remove(1);
+    try std.testing.expectEqual(@as(u64, 0), try stage.size(1));
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 0), try stage.readAt(1, 0, buf[0..4]));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, buf[0..4]);
+    try stage.remove(1);
+    try stage.truncate(1, 0);
+
+    // Truncating a missing blob to a nonzero size creates it, zero-filled.
+    try stage.truncate(2, 5);
+    try std.testing.expectEqual(@as(u64, 5), try stage.size(2));
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 5), try stage.readAt(2, 0, buf[0..5]));
+    const five_zeroes: [5]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &five_zeroes, buf[0..5]);
+
+    // Truncating a missing blob to size 0 does not create it.
+    try stage.truncate(3, 0);
+    try std.testing.expectError(error.FileNotFound, stage.dir.statFile(std.testing.io, "3", .{}));
+}
