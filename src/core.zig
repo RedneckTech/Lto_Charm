@@ -18,6 +18,7 @@ const TapeEngine = @import("tape/engine.zig").TapeEngine;
 const TapePolicy = @import("tape/engine.zig").TapePolicy;
 const Emulator = @import("tape/emulator.zig").Emulator;
 const TapeBackend = @import("tape/backend.zig").TapeBackend;
+const tape_format = @import("tape/format.zig");
 const TapeInfo = tape_types.TapeInfo;
 
 const JobError = error{
@@ -1595,6 +1596,275 @@ test "core: runMaintenance with no usable tape returns NoUsableTape and keeps st
         defer env.core.freeTapeInfos(alloc, infos);
         try std.testing.expectEqual(@as(usize, 1), infos.len);
         try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+    }
+}
+
+test "core: Phase 1B lifecycle write, seal, recall, edit, delete, reclaim across reopen" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    const capacity: u64 = 100_000;
+    const policy: TapePolicy = .{
+        .chunk_target_bytes = 64,
+        .seal_idle_ns = 100,
+        .staging_high_watermark_bytes = std.math.maxInt(u64),
+        .staging_low_watermark_bytes = 0,
+        .reclaim_dead_percent = 25,
+    };
+
+    var docs_id: u64 = 0;
+    var a_id: u64 = 0;
+    var a_v1: u64 = 0;
+    var a_v2: u64 = 0;
+    var b_vid: u64 = 0;
+    var t1_uuid: [16]u8 = undefined;
+    var t2_uuid: [16]u8 = undefined;
+
+    // Phase A: full lifecycle on a fresh index.
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = capacity,
+        });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+
+        try core.initializeTape("T1", 1_001);
+        try core.initializeTape("T2", 1_001);
+
+        const docs = try core.mkdir(ROOT_ID, "docs", 0o755, 1000, 1000, 1_010);
+        docs_id = docs.id;
+        const fa = try core.createFile(docs.id, "a.txt", 0o644, 1000, 1000, 1_020);
+        a_id = fa.id;
+        a_v1 = fa.current_version_id.?;
+        try std.testing.expectEqual(@as(usize, 11), try core.writeFile(fa.id, 0, "hello world", 1_020));
+
+        // Idle maintenance seals a.txt to T1 (first blank tape by id).
+        try core.runMaintenance(1_520);
+        {
+            const info = try namespace.getVersionInfo(&core.index, a_v1);
+            try std.testing.expectEqual(VersionState.archived, info.state);
+            try std.testing.expect(!info.staged_copy);
+        }
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 11), try core.readFile(a_id, 0, &buf, 1_600));
+        try std.testing.expectEqualStrings("hello world", buf[0..11]);
+        try std.testing.expectEqual(@as(u64, 11), try core.stagingUsageBytes());
+        try core.evictCleanRecall(a_id);
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+        try std.testing.expect(!(try namespace.getVersionInfo(&core.index, a_v1)).staged_copy);
+
+        // Edit offset 0 of the archived file: recall, promote to a new staged
+        // version, and keep the old archived version live until the new one seals.
+        try std.testing.expectEqual(@as(usize, 5), try core.writeFile(a_id, 0, "HELLO", 1_700));
+        a_v2 = (try core.getattr(a_id)).current_version_id.?;
+        try std.testing.expect(a_v2 != a_v1);
+        {
+            const v2 = try namespace.getVersionInfo(&core.index, a_v2);
+            try std.testing.expectEqual(VersionState.staged, v2.state);
+            try std.testing.expect(v2.staged_copy);
+            const v1 = try namespace.getVersionInfo(&core.index, a_v1);
+            try std.testing.expectEqual(VersionState.archived, v1.state);
+            try std.testing.expect(!v1.staged_copy);
+        }
+        try std.testing.expectEqual(@as(u64, 11), try core.stagingUsageBytes());
+        try std.testing.expectEqual(@as(usize, 11), try core.readFile(a_id, 0, &buf, 1_720));
+        try std.testing.expectEqualStrings("HELLO world", buf[0..11]);
+
+        const seal_a = try core.requestJob(.seal_pressure, null, 1_750);
+        try std.testing.expectEqual(@as(usize, 1), try core.runPendingJobs(1_750, 10));
+        try std.testing.expectEqual(tape_types.JobState.done, try tape_jobs.getState(&core.index, seal_a));
+        {
+            const info = try namespace.getVersionInfo(&core.index, a_v2);
+            try std.testing.expectEqual(VersionState.archived, info.state);
+            try std.testing.expect(!info.staged_copy);
+            const old = try namespace.getVersionInfo(&core.index, a_v1);
+            try std.testing.expectEqual(VersionState.dead, old.state);
+        }
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+
+        // Second file: 40 bytes, sealed on the same active tape T1, then unlinked.
+        const b_bytes = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        const fb = try core.createFile(ROOT_ID, "b.txt", 0o644, 1000, 1000, 1_800);
+        b_vid = fb.current_version_id.?;
+        try std.testing.expectEqual(@as(usize, 40), try core.writeFile(fb.id, 0, b_bytes, 1_800));
+        _ = try core.requestJob(.seal_pressure, null, 1_850);
+        try std.testing.expectEqual(@as(usize, 1), try core.runPendingJobs(1_850, 10));
+        try std.testing.expectEqual(
+            VersionState.archived,
+            (try namespace.getVersionInfo(&core.index, b_vid)).state,
+        );
+        try core.unlink(ROOT_ID, "b.txt", 1_900);
+        try std.testing.expectEqual(
+            VersionState.dead,
+            (try namespace.getVersionInfo(&core.index, b_vid)).state,
+        );
+
+        // T1 is now 51/62 dead bytes. Mark it full (the same state transition
+        // the sealer applies when a tape runs out of room), then maintain.
+        try core.index.db.exec("UPDATE tapes SET state = 4 WHERE barcode = 'T1'");
+        try core.runMaintenance(1_950);
+
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        t1_uuid = infos[0].tape_uuid orelse return error.TestExpectedUuid;
+        t2_uuid = infos[1].tape_uuid orelse return error.TestExpectedUuid;
+        try std.testing.expectEqualStrings("T1", infos[0].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].used_bytes);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].live_bytes);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].dead_bytes);
+        try std.testing.expectEqual(@as(u64, 1), infos[0].next_seq);
+        try std.testing.expectEqualStrings("T2", infos[1].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 11), infos[1].used_bytes);
+        try std.testing.expectEqual(@as(u64, 11), infos[1].live_bytes);
+        try std.testing.expectEqual(@as(u64, 0), infos[1].dead_bytes);
+        try std.testing.expectEqual(@as(u64, 2), infos[1].next_seq);
+
+        // Reclaim moved a_v2's 11 live bytes to T2 as seq 1 and erased T1's chunks.
+        {
+            var stmt = try core.index.db.prepare(
+                \\SELECT t.barcode, c.seq, c.payload_len
+                \\FROM chunks c JOIN tapes t ON t.id = c.tape_id
+                \\JOIN extents e ON e.chunk_id = c.id
+                \\WHERE e.version_id = ?1
+            );
+            defer stmt.finalize();
+            try stmt.bindInt64(1, @intCast(a_v2));
+            try std.testing.expectEqual(true, try stmt.step());
+            try std.testing.expectEqualStrings("T2", stmt.columnText(0));
+            try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(1));
+            try std.testing.expectEqual(@as(i64, 11), stmt.columnInt64(2));
+            try std.testing.expectEqual(false, try stmt.step());
+        }
+        {
+            var src_chunks = try core.index.db.prepare(
+                "SELECT COUNT(*) FROM chunks WHERE tape_id = (SELECT id FROM tapes WHERE barcode = 'T1')",
+            );
+            defer src_chunks.finalize();
+            try std.testing.expectEqual(true, try src_chunks.step());
+            try std.testing.expectEqual(@as(i64, 0), src_chunks.columnInt64(0));
+        }
+        {
+            var dead_extents = try core.index.db.prepare(
+                "SELECT COUNT(*) FROM extents WHERE version_id = ?1",
+            );
+            defer dead_extents.finalize();
+            try dead_extents.bindInt64(1, @intCast(b_vid));
+            try std.testing.expectEqual(true, try dead_extents.step());
+            try std.testing.expectEqual(@as(i64, 0), dead_extents.columnInt64(0));
+        }
+    }
+
+    // Phase B: reopen the same index, staging, and emulated library.
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = capacity,
+        });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 5_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        try std.testing.expectEqualStrings("T1", infos[0].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(?u32, 1), infos[0].slot);
+        try std.testing.expectEqual(t1_uuid, infos[0].tape_uuid orelse return error.TestExpectedUuid);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].used_bytes);
+        try std.testing.expectEqual(@as(u64, 1), infos[0].next_seq);
+        try std.testing.expectEqualStrings("T2", infos[1].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(?u32, 2), infos[1].slot);
+        try std.testing.expectEqual(t2_uuid, infos[1].tape_uuid orelse return error.TestExpectedUuid);
+        try std.testing.expectEqual(@as(u64, 11), infos[1].used_bytes);
+        try std.testing.expectEqual(@as(u64, 11), infos[1].live_bytes);
+        try std.testing.expectEqual(@as(u64, 0), infos[1].dead_bytes);
+        try std.testing.expectEqual(@as(u64, 2), infos[1].next_seq);
+
+        // T1 physically holds only its fresh header; its old chunks are gone.
+        try emu.backend().load(1);
+        {
+            const header_rec = try emu.backend().readRecordAt(alloc, 0);
+            defer alloc.free(header_rec);
+            const header = try tape_format.decodeHeader(header_rec);
+            try std.testing.expectEqualStrings("T1", header.barcode);
+            try std.testing.expectEqual(t1_uuid, header.tape_uuid);
+        }
+        try std.testing.expectError(
+            error.RecordNotFound,
+            emu.backend().readRecordAt(alloc, 4 + tape_format.headerRecordLen(2)),
+        );
+        try emu.backend().unload();
+
+        // T2 holds the reclaimed chunk as seq 1.
+        {
+            var chunk_row = try core.index.db.prepare(
+                \\SELECT c.seq, c.payload_len
+                \\FROM chunks c JOIN tapes t ON t.id = c.tape_id
+                \\WHERE t.barcode = 'T2'
+            );
+            defer chunk_row.finalize();
+            try std.testing.expectEqual(true, try chunk_row.step());
+            try std.testing.expectEqual(@as(i64, 1), chunk_row.columnInt64(0));
+            try std.testing.expectEqual(@as(i64, 11), chunk_row.columnInt64(1));
+            try std.testing.expectEqual(false, try chunk_row.step());
+        }
+
+        const docs_id2 = try core.lookup(ROOT_ID, "docs");
+        try std.testing.expectEqual(docs_id, docs_id2);
+        const a_id2 = try core.lookup(docs_id2, "a.txt");
+        try std.testing.expectEqual(a_id, a_id2);
+        try std.testing.expectError(error.NotFound, core.lookup(ROOT_ID, "b.txt"));
+        const attr = try core.getattr(a_id2);
+        try std.testing.expectEqual(@as(u64, 11), attr.size);
+        try std.testing.expectEqual(a_v2, attr.current_version_id.?);
+
+        // Read recalls from T2; evicting leaves staging clean.
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 11), try core.readFile(a_id2, 0, &buf, 5_100));
+        try std.testing.expectEqualStrings("HELLO world", buf[0..11]);
+        {
+            const info = try namespace.getVersionInfo(&core.index, a_v2);
+            try std.testing.expectEqual(VersionState.archived, info.state);
+            try std.testing.expect(info.staged_copy);
+        }
+        try std.testing.expectEqual(@as(u64, 11), try core.stagingUsageBytes());
+        try core.evictCleanRecall(a_id2);
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+        try std.testing.expectEqual(@as(u64, 0), try core.staging.size(a_v2));
+        try std.testing.expect(!(try namespace.getVersionInfo(&core.index, a_v2)).staged_copy);
     }
 }
 

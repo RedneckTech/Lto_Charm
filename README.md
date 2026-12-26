@@ -6,7 +6,7 @@
 
 `lto_charm` turns an LTO tape library into bulk storage you use like any other HDD-based NAS: mount it over NFS or Samba, then open, edit, create, rename, and delete files with normal tools and file managers.
 
-> **Status:** Early development. The design spec is approved and the Phase 1A implementation plan is ready; implementation starts with the core storage engine.
+> **Status:** Early development. Phase 1A (core foundation) is complete, and the Phase 1B tape engine — tape format, emulator, sealing, recall, and reclaim — is implemented. FUSE, SCSI hardware, and appliance work remain for Plans 1C–1E.
 
 ## How it works
 
@@ -45,7 +45,8 @@ Phase 3 broadens this to more hardware, multiple drives, and Windows/macOS clien
 - [x] Design spec approved: [docs/superpowers/specs/2026-12-25-lto-charm-design.md](docs/superpowers/specs/2026-12-25-lto-charm-design.md)
 - [x] Phase 1A implementation plan ready: [docs/superpowers/plans/2026-12-26-phase1a-core-foundation.md](docs/superpowers/plans/2026-12-26-phase1a-core-foundation.md)
 - [x] Phase 1A: core foundation (SQLite index, namespace, staging)
-- [ ] Phase 1B–1E: tape engine, FUSE, SCSI hardware, appliance/shares/UI/installer
+- [x] Phase 1B: tape engine, emulator, seal/recall/reclaim
+- [ ] Phase 1C–1E: FUSE, SCSI hardware, appliance/shares/UI/installer
 
 ## Development
 
@@ -58,7 +59,7 @@ Planned repository layout:
 | `src/` | Zig core: index, namespace, staging, tape, FUSE, CLI/daemon |
 | `vendor/sqlite/` | SQLite 3.46.1 amalgamation |
 | `docs/superpowers/` | Design spec and implementation plans |
-| `docs/format/` | On-disk documentation: [index schema v1](docs/format/index-v1.md), tape format (later) |
+| `docs/format/` | On-disk documentation: [index schema v2](docs/format/index-v2.md) ([v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
 | `web/` | Plain Python 3 dashboard (later phase) |
 
 Commands (available once the Phase 1A scaffold lands):
