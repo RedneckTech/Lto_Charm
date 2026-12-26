@@ -23,4 +23,5 @@ test {
     _ = @import("tape/emulator.zig");
     _ = @import("tape/format.zig");
     _ = @import("tape/jobs.zig");
+    _ = @import("tape/engine.zig");
 }
