@@ -109,6 +109,25 @@ pub const Core = struct {
         if (dead_version_id) |version_id| try self.staging.remove(version_id);
     }
 
+    pub fn rename(
+        self: *Core,
+        old_parent: u64,
+        old_name: []const u8,
+        new_parent: u64,
+        new_name: []const u8,
+        now_ns: i64,
+    ) !void {
+        const dead_version_id = try namespace.rename(
+            &self.index,
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            now_ns,
+        );
+        if (dead_version_id) |version_id| try self.staging.remove(version_id);
+    }
+
     pub fn createFile(
         self: *Core,
         parent_id: u64,
@@ -555,6 +574,233 @@ test "metadata: defaults, masking, and both-null chown" {
     try std.testing.expectEqual(@as(i64, 1_500), info.atime_ns);
     try std.testing.expectEqual(@as(i64, 1_500), info.mtime_ns);
     try std.testing.expectEqual(@as(i64, 1_500), info.ctime_ns);
+}
+
+test "rename: files move within and across directories" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const d = try env.core.mkdir(ROOT_ID, "d", 0o755, 1000, 1001, 1_100);
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "data", 1_300);
+
+    try env.core.rename(ROOT_ID, "f", d.id, "g", 1_400);
+    try std.testing.expectError(error.NotFound, env.core.lookup(ROOT_ID, "f"));
+    try std.testing.expectEqual(f.id, try env.core.lookup(d.id, "g"));
+    try std.testing.expectEqual(@as(i64, 1_400), (try env.core.getattr(f.id)).ctime_ns);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try env.core.readFile(f.id, 0, &buf, 1_500));
+    try std.testing.expectEqualStrings("data", buf[0..4]);
+
+    const root_after_move = try env.core.getattr(ROOT_ID);
+    try std.testing.expectEqual(@as(i64, 1_400), root_after_move.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 1_400), root_after_move.ctime_ns);
+    const d_after_move = try env.core.getattr(d.id);
+    try std.testing.expectEqual(@as(i64, 1_400), d_after_move.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 1_400), d_after_move.ctime_ns);
+
+    // same path is a no-op success
+    try env.core.rename(d.id, "g", d.id, "g", 1_600);
+    try std.testing.expectEqual(@as(i64, 1_400), (try env.core.getattr(f.id)).ctime_ns);
+    try std.testing.expectEqual(@as(i64, 1_400), (try env.core.getattr(d.id)).mtime_ns);
+}
+
+test "rename: overwrites files and frees replaced versions" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const src = try env.core.createFile(ROOT_ID, "src", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(src.id, 0, "new", 1_200);
+    const dst = try env.core.createFile(ROOT_ID, "dst", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(dst.id, 0, "old", 1_200);
+    const dst_vid = dst.current_version_id.?;
+
+    try env.core.rename(ROOT_ID, "src", ROOT_ID, "dst", 1_300);
+    try std.testing.expectEqual(src.id, try env.core.lookup(ROOT_ID, "dst"));
+    try std.testing.expectError(error.NotFound, env.core.getattr(dst.id));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(dst_vid));
+    // versions row for dst_vid: state == dead, inode_id IS NULL
+    var version_row = try env.core.index.db.prepare(
+        "SELECT state, inode_id FROM versions WHERE id = ?1",
+    );
+    defer version_row.finalize();
+    try version_row.bindInt64(1, @intCast(dst_vid));
+    try std.testing.expectEqual(true, try version_row.step());
+    try std.testing.expectEqual(
+        @as(i64, @intCast(@backingInt(VersionState.dead))),
+        version_row.columnInt64(0),
+    );
+    try std.testing.expect(version_row.columnIsNull(1));
+
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(src.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("new", buf[0..3]);
+}
+
+test "rename: directory rules, link counts, and rollback" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const a = try env.core.mkdir(ROOT_ID, "a", 0o755, 1000, 1001, 1_100);
+    const b = try env.core.mkdir(ROOT_ID, "b", 0o755, 1000, 1001, 1_100);
+    _ = try env.core.mkdir(a.id, "child", 0o755, 1000, 1001, 1_200);
+
+    // dir into its own descendant fails, state unchanged
+    try std.testing.expectError(error.InvalidArgument, env.core.rename(ROOT_ID, "a", a.id, "a2", 1_300));
+    try std.testing.expectEqual(a.id, try env.core.lookup(ROOT_ID, "a"));
+    try std.testing.expectError(error.NotFound, env.core.lookup(a.id, "a2"));
+
+    // move dir a into b: root nlink--, b nlink++
+    try env.core.rename(ROOT_ID, "a", b.id, "a", 1_400);
+    try std.testing.expectEqual(@as(u64, a.id), try env.core.lookup(b.id, "a"));
+    try std.testing.expectEqual(@as(u32, 3), (try env.core.getattr(ROOT_ID)).nlink); // root: 2 + subdir b
+    try std.testing.expectEqual(@as(u32, 3), (try env.core.getattr(b.id)).nlink); // b: 2 + subdir a
+
+    // non-empty target dir rejected with no changes
+    const c = try env.core.mkdir(ROOT_ID, "c", 0o755, 1000, 1001, 1_500);
+    _ = try env.core.mkdir(c.id, "stuff", 0o755, 1000, 1001, 1_500);
+    try std.testing.expectError(error.NotEmpty, env.core.rename(b.id, "a", ROOT_ID, "c", 1_600));
+    try std.testing.expectEqual(@as(u64, a.id), try env.core.lookup(b.id, "a"));
+    try std.testing.expectEqual(@as(u64, c.id), try env.core.lookup(ROOT_ID, "c"));
+
+    // dir over empty dir succeeds; file over dir / dir over file rejected
+    const empty = try env.core.mkdir(ROOT_ID, "empty", 0o755, 1000, 1001, 1_700);
+    try env.core.rename(ROOT_ID, "c", ROOT_ID, "empty", 1_800);
+    try std.testing.expectError(error.NotFound, env.core.getattr(empty.id));
+    try std.testing.expectEqual(c.id, try env.core.lookup(ROOT_ID, "empty"));
+
+    _ = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_900);
+    try std.testing.expectError(error.NotDir, env.core.rename(ROOT_ID, "empty", ROOT_ID, "f", 2_000));
+    try std.testing.expectError(error.IsDir, env.core.rename(ROOT_ID, "f", ROOT_ID, "empty", 2_000));
+}
+
+test "rename: overwriting a hard-linked target keeps other link and content" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const src = try env.core.createFile(ROOT_ID, "src", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(src.id, 0, "new", 1_200);
+    const dst = try env.core.createFile(ROOT_ID, "dst", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(dst.id, 0, "old", 1_200);
+    const dst_vid = dst.current_version_id.?;
+    try env.core.link(ROOT_ID, "dst2", dst.id, 1_250);
+    try std.testing.expectEqual(@as(u32, 2), (try env.core.getattr(dst.id)).nlink);
+
+    try env.core.rename(ROOT_ID, "src", ROOT_ID, "dst", 1_300);
+    try std.testing.expectEqual(src.id, try env.core.lookup(ROOT_ID, "dst"));
+    try std.testing.expectEqual(dst.id, try env.core.lookup(ROOT_ID, "dst2"));
+    try std.testing.expectEqual(@as(u32, 1), (try env.core.getattr(dst.id)).nlink);
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(dst_vid));
+
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(dst.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("old", buf[0..3]);
+
+    var version_row = try env.core.index.db.prepare(
+        "SELECT state, inode_id FROM versions WHERE id = ?1",
+    );
+    defer version_row.finalize();
+    try version_row.bindInt64(1, @intCast(dst_vid));
+    try std.testing.expectEqual(true, try version_row.step());
+    try std.testing.expectEqual(
+        @as(i64, @intCast(@backingInt(VersionState.staged))),
+        version_row.columnInt64(0),
+    );
+    try std.testing.expectEqual(@as(i64, @intCast(dst.id)), version_row.columnInt64(1));
+
+    // renaming one hard link over another name of the same inode is a no-op
+    try env.core.link(ROOT_ID, "dst3", src.id, 1_500);
+    const before = try env.core.getattr(src.id);
+    try env.core.rename(ROOT_ID, "dst", ROOT_ID, "dst3", 1_600);
+    try std.testing.expectEqual(src.id, try env.core.lookup(ROOT_ID, "dst"));
+    try std.testing.expectEqual(src.id, try env.core.lookup(ROOT_ID, "dst3"));
+    const after = try env.core.getattr(src.id);
+    try std.testing.expectEqual(@as(u32, 2), after.nlink);
+    try std.testing.expectEqual(before.ctime_ns, after.ctime_ns);
+}
+
+test "rename: directory overwrite across parents preserves link counts" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const a = try env.core.mkdir(ROOT_ID, "a", 0o755, 1000, 1001, 1_100);
+    const b = try env.core.mkdir(ROOT_ID, "b", 0o755, 1000, 1001, 1_100);
+    const x = try env.core.mkdir(a.id, "x", 0o755, 1000, 1001, 1_200);
+    const y = try env.core.mkdir(b.id, "y", 0o755, 1000, 1001, 1_200);
+
+    try env.core.rename(a.id, "x", b.id, "y", 1_300);
+    try std.testing.expectEqual(x.id, try env.core.lookup(b.id, "y"));
+    try std.testing.expectError(error.NotFound, env.core.getattr(y.id));
+    try std.testing.expectEqual(@as(u32, 4), (try env.core.getattr(ROOT_ID)).nlink); // root: 2 + a + b
+    try std.testing.expectEqual(@as(u32, 2), (try env.core.getattr(a.id)).nlink); // a lost x
+    try std.testing.expectEqual(@as(u32, 3), (try env.core.getattr(b.id)).nlink); // b kept one subdir (x)
+    try std.testing.expectEqual(@as(u32, 2), (try env.core.getattr(x.id)).nlink);
+}
+
+test "rename: failed calls leave rows, links, metadata, and blobs unchanged" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const d = try env.core.mkdir(ROOT_ID, "d", 0o755, 1000, 1001, 1_100);
+    _ = try env.core.mkdir(d.id, "sub", 0o755, 1000, 1001, 1_100);
+    const c = try env.core.mkdir(ROOT_ID, "c", 0o755, 1000, 1001, 1_100);
+    _ = try env.core.mkdir(c.id, "stuff", 0o755, 1000, 1001, 1_100);
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_300);
+    const t = try env.core.createFile(ROOT_ID, "t", 0o644, 1000, 1001, 1_200);
+    _ = try env.core.writeFile(t.id, 0, "xyz", 1_300);
+    const f_vid = f.current_version_id.?;
+    const t_vid = t.current_version_id.?;
+
+    const counts_before = try testRowCounts(&env.core);
+    const root_before = try env.core.getattr(ROOT_ID);
+    const d_before = try env.core.getattr(d.id);
+    const c_before = try env.core.getattr(c.id);
+    const f_before = try env.core.getattr(f.id);
+    const t_before = try env.core.getattr(t.id);
+
+    // non-empty target dir
+    try std.testing.expectError(error.NotEmpty, env.core.rename(ROOT_ID, "d", ROOT_ID, "c", 2_000));
+    // move dir into its descendant
+    try std.testing.expectError(error.InvalidArgument, env.core.rename(ROOT_ID, "d", d.id, "moved", 2_000));
+    // type mismatches
+    try std.testing.expectError(error.IsDir, env.core.rename(ROOT_ID, "f", ROOT_ID, "c", 2_000));
+    try std.testing.expectError(error.NotDir, env.core.rename(ROOT_ID, "d", ROOT_ID, "f", 2_000));
+    // invalid names
+    try std.testing.expectError(error.InvalidName, env.core.rename(ROOT_ID, "", ROOT_ID, "x", 2_000));
+    try std.testing.expectError(error.InvalidName, env.core.rename(ROOT_ID, "f", ROOT_ID, "a/b", 2_000));
+    var long_name: [256]u8 = undefined;
+    for (&long_name) |*ch| ch.* = 'a';
+    try std.testing.expectError(error.NameTooLong, env.core.rename(ROOT_ID, long_name[0..], ROOT_ID, "x", 2_000));
+    // missing or non-directory parents
+    try std.testing.expectError(error.NotFound, env.core.rename(ROOT_ID, "nope", ROOT_ID, "x", 2_000));
+    try std.testing.expectError(error.NotFound, env.core.rename(999, "f", ROOT_ID, "x", 2_000));
+    try std.testing.expectError(error.NotFound, env.core.rename(ROOT_ID, "f", 999, "x", 2_000));
+    try std.testing.expectError(error.NotDir, env.core.rename(f.id, "f", ROOT_ID, "x", 2_000));
+    try std.testing.expectError(error.NotDir, env.core.rename(ROOT_ID, "f", f.id, "x", 2_000));
+
+    const counts_after = try testRowCounts(&env.core);
+    try std.testing.expectEqualSlices(i64, &counts_before, &counts_after);
+    const root_after = try env.core.getattr(ROOT_ID);
+    try std.testing.expectEqual(root_before.nlink, root_after.nlink);
+    try std.testing.expectEqual(root_before.mtime_ns, root_after.mtime_ns);
+    try std.testing.expectEqual(root_before.ctime_ns, root_after.ctime_ns);
+    try std.testing.expectEqual(d_before.nlink, (try env.core.getattr(d.id)).nlink);
+    try std.testing.expectEqual(c_before.nlink, (try env.core.getattr(c.id)).nlink);
+    try std.testing.expectEqual(f_before.ctime_ns, (try env.core.getattr(f.id)).ctime_ns);
+    try std.testing.expectEqual(t_before.nlink, (try env.core.getattr(t.id)).nlink);
+    try std.testing.expectEqual(d.id, try env.core.lookup(ROOT_ID, "d"));
+    try std.testing.expectEqual(c.id, try env.core.lookup(ROOT_ID, "c"));
+    try std.testing.expectEqual(f.id, try env.core.lookup(ROOT_ID, "f"));
+    try std.testing.expectEqual(t.id, try env.core.lookup(ROOT_ID, "t"));
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(f_vid));
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(t_vid));
+
+    var version_row = try env.core.index.db.prepare(
+        "SELECT state, inode_id FROM versions WHERE id = ?1",
+    );
+    defer version_row.finalize();
+    try version_row.bindInt64(1, @intCast(t_vid));
+    try std.testing.expectEqual(true, try version_row.step());
+    try std.testing.expectEqual(
+        @as(i64, @intCast(@backingInt(VersionState.staged))),
+        version_row.columnInt64(0),
+    );
+    try std.testing.expectEqual(@as(i64, @intCast(t.id)), version_row.columnInt64(1));
 }
 
 fn testRowCounts(core: *Core) ![3]i64 {
