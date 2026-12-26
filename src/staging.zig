@@ -1,12 +1,16 @@
 const std = @import("std");
 const test_support = @import("test_support.zig");
 
+pub const SCRATCH_ID_BASE: u64 = 1 << 63; // never a SQLite version id (max i64)
+
 pub const Staging = struct {
     io: std.Io,
     dir: std.Io.Dir,
 
     pub fn init(io: std.Io, root_path: []const u8) !Staging {
-        const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{});
+        const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{
+            .open_options = .{ .iterate = true },
+        });
         return .{ .io = io, .dir = dir };
     }
 
@@ -72,6 +76,37 @@ pub const Staging = struct {
             error.FileNotFound => {},
             else => return err,
         };
+    }
+
+    /// Renames blob `from_version_id` to `to_version_id`. If the source blob is absent
+    /// (e.g. a zero-length recall) this is a no-op. The destination is replaced if present;
+    /// the staging directory is synced after the rename.
+    pub fn moveBlob(self: *Staging, from_version_id: u64, to_version_id: u64) !void {
+        if (from_version_id == to_version_id) return;
+        var from_buf: [32]u8 = undefined;
+        const from_name = try blobName(from_version_id, &from_buf);
+        var to_buf: [32]u8 = undefined;
+        const to_name = try blobName(to_version_id, &to_buf);
+        self.dir.rename(from_name, self.dir, to_name, self.io) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        try self.syncDir();
+    }
+
+    /// Sum of sizes of all blob files currently in the staging root (including scratch ids).
+    pub fn usageBytes(self: *Staging) !u64 {
+        var it = self.dir.iterate();
+        var total: u64 = 0;
+        while (try it.next(self.io)) |entry| {
+            const stat = self.dir.statFile(self.io, entry.name, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (stat.kind != .file) continue;
+            total += stat.size;
+        }
+        return total;
     }
 
     pub fn size(self: *Staging, version_id: u64) !u64 {
@@ -196,6 +231,47 @@ test "staging: truncate grows sparse and shrinks, remove deletes blob" {
     // Truncating a missing blob to size 0 does not create it.
     try stage.truncate(3, 0);
     try std.testing.expectError(error.FileNotFound, stage.dir.statFile(std.testing.io, "3", .{}));
+}
+
+test "staging: moveBlob renames blobs, missing source is a no-op, usageBytes sums files" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "stage");
+    defer alloc.free(root);
+
+    var stage = try Staging.init(std.testing.io, root);
+    defer stage.deinit();
+
+    try stage.writeAt(1, 0, "abc");
+    try stage.writeAt(2, 0, "de");
+    try std.testing.expectEqual(@as(u64, 5), try stage.usageBytes());
+
+    try stage.moveBlob(1, 3);
+    try std.testing.expectEqual(@as(u64, 3), try stage.size(3));
+    try std.testing.expectEqual(@as(u64, 0), try stage.size(1));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try stage.readAt(3, 0, buf[0..3]));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+
+    // Moving over an existing destination replaces it.
+    try stage.writeAt(4, 0, "zzzz");
+    try stage.moveBlob(2, 4);
+    try std.testing.expectEqual(@as(u64, 2), try stage.size(4));
+    try std.testing.expectEqual(@as(usize, 2), try stage.readAt(4, 0, buf[0..2]));
+    try std.testing.expectEqualStrings("de", buf[0..2]);
+    try std.testing.expectEqual(@as(u64, 5), try stage.usageBytes());
+
+    // Missing source is a no-op success and leaves the destination alone.
+    try stage.moveBlob(99, 4);
+    try std.testing.expectEqual(@as(u64, 2), try stage.size(4));
+    try std.testing.expectEqual(@as(u64, 5), try stage.usageBytes());
+
+    // Scratch ids are included in usage; non-file entries are ignored.
+    try stage.writeAt(SCRATCH_ID_BASE + 1, 0, "xyz");
+    try std.testing.expectEqual(@as(u64, 8), try stage.usageBytes());
+    try stage.dir.createDir(std.testing.io, "subdir", .default_dir);
+    try std.testing.expectEqual(@as(u64, 8), try stage.usageBytes());
 }
 
 test "staging: sync flushes directory entry for newly created blobs" {
