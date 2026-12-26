@@ -455,6 +455,46 @@ test "hard links: shared content survives unlinking one name" {
     try std.testing.expectEqualStrings("abc", buf[0..3]);
 }
 
+test "schema v2: createFile marks staged_copy and unlink clears it" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    const vid = f.current_version_id.?;
+
+    {
+        var row = try env.core.index.db.prepare(
+            "SELECT state, staged_copy FROM versions WHERE id = ?1",
+        );
+        defer row.finalize();
+        try row.bindInt64(1, @intCast(vid));
+        try std.testing.expectEqual(true, try row.step());
+        try std.testing.expectEqual(@as(i64, 1), row.columnInt64(0));
+        try std.testing.expectEqual(@as(i64, 1), row.columnInt64(1));
+    }
+
+    const info = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expectEqual(VersionState.staged, info.state);
+    try std.testing.expectEqual(true, info.staged_copy);
+    try std.testing.expectEqual(@as(u64, 0), info.size);
+    try namespace.setStagedCopy(&env.core.index, vid, false);
+    try std.testing.expectEqual(false, (try namespace.getVersionInfo(&env.core.index, vid)).staged_copy);
+    try namespace.setStagedCopy(&env.core.index, vid, true);
+    try std.testing.expectError(error.NotFound, namespace.getVersionInfo(&env.core.index, 999_999));
+    try std.testing.expectError(error.NotFound, namespace.setStagedCopy(&env.core.index, 999_999, true));
+
+    try env.core.unlink(ROOT_ID, "a", 1_200);
+
+    var row = try env.core.index.db.prepare(
+        "SELECT state, staged_copy, inode_id FROM versions WHERE id = ?1",
+    );
+    defer row.finalize();
+    try row.bindInt64(1, @intCast(vid));
+    try std.testing.expectEqual(true, try row.step());
+    try std.testing.expectEqual(@as(i64, 3), row.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 0), row.columnInt64(1));
+    try std.testing.expect(row.columnIsNull(2));
+}
+
 test "unlink: last link marks version dead and removes staging blob" {
     var env = try TestEnv.init(1_000);
     defer env.deinit();

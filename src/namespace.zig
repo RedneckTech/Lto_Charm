@@ -42,6 +42,47 @@ fn kindFromSql(value: i64) Error!types.Kind {
     };
 }
 
+fn versionStateFromSql(value: i64) Error!types.VersionState {
+    return switch (value) {
+        1 => .staged,
+        2 => .archived,
+        3 => .dead,
+        else => error.InvalidState,
+    };
+}
+
+pub const VersionInfo = struct {
+    state: types.VersionState,
+    staged_copy: bool,
+    size: u64,
+};
+
+pub fn getVersionInfo(idx: *Index, version_id: u64) !VersionInfo {
+    var stmt = try idx.db.prepare(
+        "SELECT state, staged_copy, size FROM versions WHERE id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(version_id));
+    if (!try stmt.step()) return error.NotFound;
+
+    return .{
+        .state = try versionStateFromSql(stmt.columnInt64(0)),
+        .staged_copy = stmt.columnInt64(1) != 0,
+        .size = @intCast(stmt.columnInt64(2)),
+    };
+}
+
+pub fn setStagedCopy(idx: *Index, version_id: u64, staged_copy: bool) !void {
+    var stmt = try idx.db.prepare(
+        "UPDATE versions SET staged_copy = ?2 WHERE id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(version_id));
+    try stmt.bindInt64(2, @intFromBool(staged_copy));
+    if (try stmt.step()) return error.Sqlite;
+    if (idx.db.changes() != 1) return error.NotFound;
+}
+
 pub fn getInode(idx: *Index, inode_id: u64) !types.Inode {
     var stmt = try idx.db.prepare(
         \\SELECT id, generation, kind, mode, uid, gid, nlink, size,
@@ -308,7 +349,7 @@ pub fn createFile(
     var version_id: u64 = undefined;
     {
         var insert_version = try idx.db.prepare(
-            "INSERT INTO versions (inode_id, state, size, created_ns) VALUES (?1, ?2, 0, ?3)",
+            "INSERT INTO versions (inode_id, state, size, created_ns, staged_copy) VALUES (?1, ?2, 0, ?3, 1)",
         );
         defer insert_version.finalize();
         try insert_version.bindInt64(1, try toSqlId(inode_id));
@@ -710,16 +751,15 @@ pub fn unlink(
 
     var dead_version_id: ?u64 = null;
     if (child.nlink <= 1) {
-        if (child.current_version_id) |version_id| {
+        dead_version_id = child.current_version_id;
+        {
             var mark_dead = try idx.db.prepare(
-                "UPDATE versions SET state = ?2 WHERE id = ?1",
+                "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
             );
             defer mark_dead.finalize();
-            try mark_dead.bindInt64(1, try toSqlId(version_id));
+            try mark_dead.bindInt64(1, try toSqlId(child_id));
             try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
             if (try mark_dead.step()) return error.Sqlite;
-            if (idx.db.changes() != 1) return error.InvalidState;
-            dead_version_id = version_id;
         }
         {
             var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
@@ -881,17 +921,15 @@ pub fn rename(
                 if (idx.db.changes() != 1) return error.NotFound;
             }
         } else if (target_inode.nlink <= 1) {
-            if (target_inode.current_version_id) |version_id| {
+            dead_version_id = target_inode.current_version_id;
+            {
                 var mark_dead = try idx.db.prepare(
-                    "UPDATE versions SET state = ?2 WHERE id = ?1 AND inode_id = ?3",
+                    "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
                 );
                 defer mark_dead.finalize();
-                try mark_dead.bindInt64(1, try toSqlId(version_id));
+                try mark_dead.bindInt64(1, try toSqlId(tid));
                 try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
-                try mark_dead.bindInt64(3, try toSqlId(tid));
                 if (try mark_dead.step()) return error.Sqlite;
-                if (idx.db.changes() != 1) return error.InvalidState;
-                dead_version_id = version_id;
             }
             {
                 var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");

@@ -3,7 +3,7 @@ const Sqlite = @import("sqlite.zig");
 const types = @import("types.zig");
 const test_support = @import("test_support.zig");
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const migration_v1_sql =
     \\CREATE TABLE meta (
@@ -47,6 +47,62 @@ const migration_v1_sql =
     \\CREATE INDEX versions_inode ON versions(inode_id);
 ;
 
+const migration_v2_sql =
+    \\ALTER TABLE versions ADD COLUMN staged_copy INTEGER NOT NULL DEFAULT 0 CHECK (staged_copy IN (0, 1));
+    \\UPDATE versions SET staged_copy = 1 WHERE state = 1;
+    \\
+    \\CREATE TABLE tapes (
+    \\    id INTEGER PRIMARY KEY,
+    \\    barcode TEXT NOT NULL UNIQUE,
+    \\    tape_uuid BLOB UNIQUE,
+    \\    state INTEGER NOT NULL CHECK (state IN (1, 2, 3, 4, 5, 6, 7, 8, 9)),
+    \\    capacity_bytes INTEGER NOT NULL DEFAULT 0 CHECK (capacity_bytes >= 0),
+    \\    slot INTEGER,
+    \\    next_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+    \\    state_before_missing INTEGER,
+    \\    created_ns INTEGER NOT NULL,
+    \\    updated_ns INTEGER NOT NULL
+    \\) STRICT;
+    \\
+    \\CREATE TABLE chunks (
+    \\    id INTEGER PRIMARY KEY,
+    \\    tape_id INTEGER NOT NULL REFERENCES tapes(id),
+    \\    seq INTEGER NOT NULL CHECK (seq >= 1),
+    \\    tape_offset INTEGER NOT NULL CHECK (tape_offset >= 0),
+    \\    payload_len INTEGER NOT NULL CHECK (payload_len > 0),
+    \\    checksum BLOB NOT NULL,
+    \\    created_ns INTEGER NOT NULL,
+    \\    UNIQUE (tape_id, seq)
+    \\) STRICT;
+    \\
+    \\CREATE TABLE extents (
+    \\    id INTEGER PRIMARY KEY,
+    \\    version_id INTEGER NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+    \\    logical_offset INTEGER NOT NULL CHECK (logical_offset >= 0),
+    \\    length INTEGER NOT NULL CHECK (length > 0),
+    \\    chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+    \\    chunk_offset INTEGER NOT NULL CHECK (chunk_offset >= 0),
+    \\    UNIQUE (version_id, logical_offset)
+    \\) STRICT;
+    \\
+    \\CREATE INDEX extents_chunk ON extents(chunk_id);
+    \\CREATE INDEX extents_version ON extents(version_id);
+    \\
+    \\CREATE TABLE jobs (
+    \\    id INTEGER PRIMARY KEY,
+    \\    kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3, 4, 5, 6)),
+    \\    priority INTEGER NOT NULL,
+    \\    state INTEGER NOT NULL CHECK (state IN (1, 2, 3, 4)),
+    \\    target_id INTEGER,
+    \\    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    \\    last_error TEXT,
+    \\    created_ns INTEGER NOT NULL,
+    \\    updated_ns INTEGER NOT NULL
+    \\) STRICT;
+    \\
+    \\CREATE INDEX jobs_state_priority ON jobs(state, priority, id);
+;
+
 pub const Index = struct {
     gpa: std.mem.Allocator,
     db: Sqlite.Db,
@@ -57,7 +113,8 @@ pub const Index = struct {
     };
 
     /// Opens (or creates) the index database at `options.path`.
-    /// A fresh database is migrated to schema v1 and seeded with the root inode.
+    /// Migrations run sequentially in one transaction; a fresh database is
+    /// migrated to the current schema and seeded with the root inode.
     pub fn open(gpa: std.mem.Allocator, options: OpenOptions) !Index {
         const path_z = try gpa.dupeSentinel(u8, options.path, 0);
         defer gpa.free(path_z);
@@ -82,7 +139,8 @@ pub const Index = struct {
                 try db.exec(migration_v1_sql);
                 try insertRootInode(&db, options.now_ns);
             }
-            try db.exec("PRAGMA user_version = 1");
+            try db.exec(migration_v2_sql);
+            try db.exec("PRAGMA user_version = 2");
             try db.commit();
         }
 
@@ -110,7 +168,7 @@ fn insertRootInode(db: *Sqlite.Db, now_ns: i64) !void {
     if (try stmt.step()) return error.Sqlite;
 }
 
-test "index: creates schema v1 and root inode at now_ns" {
+test "index: creates schema v2 and root inode at now_ns" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -123,22 +181,22 @@ test "index: creates schema v1 and root inode at now_ns" {
     var version = try idx.db.prepare("PRAGMA user_version");
     defer version.finalize();
     try std.testing.expectEqual(true, try version.step());
-    try std.testing.expectEqual(@as(i64, 1), version.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 2), version.columnInt64(0));
     try std.testing.expectEqual(false, try version.step());
 
     var tables = try idx.db.prepare(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'inodes', 'dirents', 'versions') AND sql LIKE '%STRICT%'",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'inodes', 'dirents', 'versions', 'tapes', 'chunks', 'extents', 'jobs') AND sql LIKE '%STRICT%'",
     );
     defer tables.finalize();
     try std.testing.expectEqual(true, try tables.step());
-    try std.testing.expectEqual(@as(i64, 4), tables.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 8), tables.columnInt64(0));
 
     var indexes = try idx.db.prepare(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('dirents_child', 'versions_inode')",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('dirents_child', 'versions_inode', 'extents_chunk', 'extents_version', 'jobs_state_priority')",
     );
     defer indexes.finalize();
     try std.testing.expectEqual(true, try indexes.step());
-    try std.testing.expectEqual(@as(i64, 2), indexes.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 5), indexes.columnInt64(0));
 
     var inode_count = try idx.db.prepare("SELECT COUNT(*) FROM inodes");
     defer inode_count.finalize();
@@ -195,7 +253,7 @@ test "index: reopen preserves root and rejects newer schema" {
         try std.testing.expectEqual(@as(i64, 1_000), row.columnInt64(2));
         try std.testing.expectEqual(false, try row.step());
 
-        try idx.db.exec("PRAGMA user_version = 2");
+        try idx.db.exec("PRAGMA user_version = 3");
     }
 
     try std.testing.expectError(
@@ -206,4 +264,60 @@ test "index: reopen preserves root and rejects newer schema" {
         error.SchemaTooNew,
         Index.open(alloc, .{ .path = path, .now_ns = 20_000 }),
     );
+}
+
+test "index: migrates v1 database to v2 preserving data" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try test_support.tmpPath(alloc, &tmp, "migrate_v1.db");
+    defer alloc.free(path);
+
+    {
+        var db = try Sqlite.Db.open(path);
+        defer db.close();
+        try db.exec(migration_v1_sql);
+        try insertRootInode(&db, 1_000);
+        try db.exec(
+            \\INSERT INTO inodes (
+            \\    id, generation, kind, mode, uid, gid, nlink, size,
+            \\    atime_ns, mtime_ns, ctime_ns, symlink_target, current_version_id
+            \\) VALUES (2, 1, 1, 420, 1000, 1000, 1, 5, 1000, 1000, 1000, NULL, 1)
+        );
+        try db.exec(
+            \\INSERT INTO versions (id, inode_id, state, size, created_ns)
+            \\VALUES (1, 2, 1, 5, 1000), (2, 2, 3, 7, 1000)
+        );
+        try db.exec("PRAGMA user_version = 1");
+    }
+
+    var idx = try Index.open(alloc, .{ .path = path, .now_ns = 2_000 });
+    defer idx.close();
+
+    var version = try idx.db.prepare("PRAGMA user_version");
+    defer version.finalize();
+    try std.testing.expectEqual(true, try version.step());
+    try std.testing.expectEqual(@as(i64, 2), version.columnInt64(0));
+
+    var staged = try idx.db.prepare("SELECT state, staged_copy, size FROM versions WHERE id = 1");
+    defer staged.finalize();
+    try std.testing.expectEqual(true, try staged.step());
+    try std.testing.expectEqual(@as(i64, 1), staged.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 1), staged.columnInt64(1));
+    try std.testing.expectEqual(@as(i64, 5), staged.columnInt64(2));
+
+    var dead = try idx.db.prepare("SELECT state, staged_copy, size FROM versions WHERE id = 2");
+    defer dead.finalize();
+    try std.testing.expectEqual(true, try dead.step());
+    try std.testing.expectEqual(@as(i64, 3), dead.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 0), dead.columnInt64(1));
+    try std.testing.expectEqual(@as(i64, 7), dead.columnInt64(2));
+
+    var root = try idx.db.prepare("SELECT id, atime_ns, mtime_ns, ctime_ns FROM inodes WHERE id = 1");
+    defer root.finalize();
+    try std.testing.expectEqual(true, try root.step());
+    try std.testing.expectEqual(@as(i64, 1), root.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 1_000), root.columnInt64(1));
+    try std.testing.expectEqual(@as(i64, 1_000), root.columnInt64(2));
+    try std.testing.expectEqual(@as(i64, 1_000), root.columnInt64(3));
 }
