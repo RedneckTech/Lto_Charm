@@ -259,3 +259,178 @@ pub fn rmdir(idx: *Index, parent_id: u64, name: []const u8, now_ns: i64) !void {
 
     try idx.db.commit();
 }
+
+pub fn createFile(
+    idx: *Index,
+    parent_id: u64,
+    name: []const u8,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    now_ns: i64,
+) !types.Inode {
+    try validateName(name, false);
+
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    const parent = try getInode(idx, parent_id);
+    if (parent.kind != .dir) return error.NotDir;
+
+    {
+        var existing = try idx.db.prepare("SELECT 1 FROM dirents WHERE parent_id = ?1 AND name = ?2");
+        defer existing.finalize();
+        try existing.bindInt64(1, try toSqlId(parent_id));
+        try existing.bindBlob(2, name);
+        if (try existing.step()) return error.AlreadyExists;
+    }
+
+    var inode_id: u64 = undefined;
+    {
+        var insert_inode = try idx.db.prepare(
+            \\INSERT INTO inodes (
+            \\    kind, mode, uid, gid, nlink, size,
+            \\    atime_ns, mtime_ns, ctime_ns, current_version_id
+            \\) VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?5, ?5, NULL)
+        );
+        defer insert_inode.finalize();
+        try insert_inode.bindInt64(1, @intCast(@backingInt(types.Kind.file)));
+        try insert_inode.bindInt64(2, @intCast(mode & types.PERM_MASK));
+        try insert_inode.bindInt64(3, @intCast(uid));
+        try insert_inode.bindInt64(4, @intCast(gid));
+        try insert_inode.bindInt64(5, now_ns);
+        if (try insert_inode.step()) return error.Sqlite;
+    }
+    const inode_rowid = idx.db.lastInsertRowid();
+    if (inode_rowid <= 0) return error.Sqlite;
+    inode_id = @intCast(inode_rowid);
+
+    var version_id: u64 = undefined;
+    {
+        var insert_version = try idx.db.prepare(
+            "INSERT INTO versions (inode_id, state, size, created_ns) VALUES (?1, ?2, 0, ?3)",
+        );
+        defer insert_version.finalize();
+        try insert_version.bindInt64(1, try toSqlId(inode_id));
+        try insert_version.bindInt64(2, @intCast(@backingInt(types.VersionState.staged)));
+        try insert_version.bindInt64(3, now_ns);
+        if (try insert_version.step()) return error.Sqlite;
+    }
+    const version_rowid = idx.db.lastInsertRowid();
+    if (version_rowid <= 0) return error.Sqlite;
+    version_id = @intCast(version_rowid);
+
+    {
+        var set_version = try idx.db.prepare(
+            "UPDATE inodes SET current_version_id = ?2 WHERE id = ?1",
+        );
+        defer set_version.finalize();
+        try set_version.bindInt64(1, try toSqlId(inode_id));
+        try set_version.bindInt64(2, try toSqlId(version_id));
+        if (try set_version.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    {
+        var insert_dirent = try idx.db.prepare(
+            "INSERT INTO dirents (parent_id, name, child_id) VALUES (?1, ?2, ?3)",
+        );
+        defer insert_dirent.finalize();
+        try insert_dirent.bindInt64(1, try toSqlId(parent_id));
+        try insert_dirent.bindBlob(2, name);
+        try insert_dirent.bindInt64(3, try toSqlId(inode_id));
+        if (try insert_dirent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.Sqlite;
+    }
+
+    {
+        var update_parent = try idx.db.prepare(
+            "UPDATE inodes SET mtime_ns = ?2, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_parent.finalize();
+        try update_parent.bindInt64(1, try toSqlId(parent_id));
+        try update_parent.bindInt64(2, now_ns);
+        if (try update_parent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    const created = try getInode(idx, inode_id);
+    try idx.db.commit();
+    return created;
+}
+
+pub const FileTarget = struct {
+    inode: types.Inode,
+    version_id: u64,
+};
+
+/// Loads `inode_id` and verifies it is a regular file with an existing
+/// current version row. Directories report `IsDir`, symlinks `NotFile`, and
+/// missing or dangling version links `InvalidState`.
+pub fn requireFileTarget(idx: *Index, inode_id: u64) !FileTarget {
+    const inode = try getInode(idx, inode_id);
+    switch (inode.kind) {
+        .file => {},
+        .dir => return error.IsDir,
+        .symlink => return error.NotFile,
+    }
+    const version_id = inode.current_version_id orelse return error.InvalidState;
+
+    var stmt = try idx.db.prepare("SELECT 1 FROM versions WHERE id = ?1 AND inode_id = ?2");
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(version_id));
+    try stmt.bindInt64(2, try toSqlId(inode_id));
+    if (!try stmt.step()) return error.InvalidState;
+
+    return .{ .inode = inode, .version_id = version_id };
+}
+
+/// Updates both the inode and its current version size, and stamps
+/// `mtime_ns`/`ctime_ns`, in one transaction.
+pub fn setFileSize(
+    idx: *Index,
+    inode_id: u64,
+    version_id: u64,
+    size: u64,
+    now_ns: i64,
+) !void {
+    const sql_size = std.math.cast(i64, size) orelse return error.TooLarge;
+
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    {
+        var update_inode = try idx.db.prepare(
+            "UPDATE inodes SET size = ?2, mtime_ns = ?3, ctime_ns = ?3 WHERE id = ?1",
+        );
+        defer update_inode.finalize();
+        try update_inode.bindInt64(1, try toSqlId(inode_id));
+        try update_inode.bindInt64(2, sql_size);
+        try update_inode.bindInt64(3, now_ns);
+        if (try update_inode.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    {
+        var update_version = try idx.db.prepare(
+            "UPDATE versions SET size = ?2 WHERE id = ?1 AND inode_id = ?3",
+        );
+        defer update_version.finalize();
+        try update_version.bindInt64(1, try toSqlId(version_id));
+        try update_version.bindInt64(2, sql_size);
+        try update_version.bindInt64(3, try toSqlId(inode_id));
+        if (try update_version.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.InvalidState;
+    }
+
+    try idx.db.commit();
+}
+
+pub fn touchAccessTime(idx: *Index, inode_id: u64, now_ns: i64) !void {
+    var stmt = try idx.db.prepare("UPDATE inodes SET atime_ns = ?2 WHERE id = ?1");
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    try stmt.bindInt64(2, now_ns);
+    if (try stmt.step()) return error.Sqlite;
+    if (idx.db.changes() != 1) return error.NotFound;
+}

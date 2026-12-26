@@ -77,6 +77,69 @@ pub const Core = struct {
     pub fn rmdir(self: *Core, parent_id: u64, name: []const u8, now_ns: i64) !void {
         return namespace.rmdir(&self.index, parent_id, name, now_ns);
     }
+
+    pub fn createFile(
+        self: *Core,
+        parent_id: u64,
+        name: []const u8,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        now_ns: i64,
+    ) !Inode {
+        return namespace.createFile(&self.index, parent_id, name, mode, uid, gid, now_ns);
+    }
+
+    pub fn readFile(
+        self: *Core,
+        inode_id: u64,
+        offset: u64,
+        buffer: []u8,
+        now_ns: i64,
+    ) !usize {
+        const target = try namespace.requireFileTarget(&self.index, inode_id);
+        if (offset >= target.inode.size) return 0;
+
+        const remaining = target.inode.size - offset;
+        const n: usize = @intCast(@min(@as(u64, @intCast(buffer.len)), remaining));
+        if (n == 0) return 0;
+
+        _ = try self.staging.readAt(target.version_id, offset, buffer[0..n]);
+        try namespace.touchAccessTime(&self.index, inode_id, now_ns);
+        return n;
+    }
+
+    pub fn writeFile(
+        self: *Core,
+        inode_id: u64,
+        offset: u64,
+        bytes: []const u8,
+        now_ns: i64,
+    ) !usize {
+        const target = try namespace.requireFileTarget(&self.index, inode_id);
+        const max_size: u64 = @intCast(std.math.maxInt(i64));
+        const len: u64 = @intCast(bytes.len);
+        if (offset > max_size or len > max_size - offset) return error.TooLarge;
+        if (bytes.len == 0) return 0;
+
+        try self.staging.writeAt(target.version_id, offset, bytes);
+        const new_size = @max(target.inode.size, offset + len);
+        try namespace.setFileSize(&self.index, inode_id, target.version_id, new_size, now_ns);
+        return bytes.len;
+    }
+
+    pub fn truncate(self: *Core, inode_id: u64, size: u64, now_ns: i64) !void {
+        const target = try namespace.requireFileTarget(&self.index, inode_id);
+        if (size > @as(u64, @intCast(std.math.maxInt(i64)))) return error.TooLarge;
+
+        try self.staging.truncate(target.version_id, size);
+        try namespace.setFileSize(&self.index, inode_id, target.version_id, size, now_ns);
+    }
+
+    pub fn fsyncFile(self: *Core, inode_id: u64) !void {
+        const target = try namespace.requireFileTarget(&self.index, inode_id);
+        try self.staging.sync(target.version_id);
+    }
 };
 
 test "core: root inode metadata and dot lookups" {
@@ -179,4 +242,130 @@ test "directories: name boundaries and error cases" {
     const nested = try env.core.mkdir(ROOT_ID, "parent", 0o755, 1000, 1000, 1_500);
     _ = try env.core.mkdir(nested.id, "child", 0o755, 1000, 1000, 1_600);
     try std.testing.expectError(error.NotEmpty, env.core.rmdir(ROOT_ID, "parent", 1_700));
+}
+
+test "createFile: creates a staged empty version and dirent" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_100);
+    try std.testing.expectEqual(Kind.file, f.kind);
+    try std.testing.expectEqual(@as(u32, 1), f.nlink);
+    try std.testing.expectEqual(@as(u16, 0o644), f.mode);
+    try std.testing.expectEqual(@as(u64, 0), f.size);
+    const vid = f.current_version_id.?;
+
+    var version_row = try env.core.index.db.prepare(
+        "SELECT inode_id, state, size, created_ns FROM versions WHERE id = ?1",
+    );
+    defer version_row.finalize();
+    try version_row.bindInt64(1, @intCast(vid));
+    try std.testing.expectEqual(true, try version_row.step());
+    try std.testing.expectEqual(@as(i64, @intCast(f.id)), version_row.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, @intCast(@backingInt(VersionState.staged))), version_row.columnInt64(1));
+    try std.testing.expectEqual(@as(i64, 0), version_row.columnInt64(2));
+    try std.testing.expectEqual(@as(i64, 1_100), version_row.columnInt64(3));
+    try std.testing.expectEqual(false, try version_row.step());
+
+    try std.testing.expectEqual(f.id, try env.core.lookup(ROOT_ID, "a.txt"));
+    try std.testing.expectError(error.AlreadyExists, env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_200));
+}
+
+test "file I/O: positional writes, sparse gaps, EOF, atime/mtime" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_100);
+
+    try std.testing.expectEqual(@as(usize, 5), try env.core.writeFile(f.id, 0, "hello", 2_000));
+    const info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u64, 5), info.size);
+    try std.testing.expectEqual(@as(i64, 2_000), info.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 2_000), info.ctime_ns);
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 2_100));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    try std.testing.expectEqual(@as(i64, 2_100), (try env.core.getattr(f.id)).atime_ns);
+
+    // sparse gap: "hello" at 0, "xy" at 8 -> size 10, bytes 5..8 zero
+    try std.testing.expectEqual(@as(usize, 2), try env.core.writeFile(f.id, 8, "xy", 2_200));
+    try std.testing.expectEqual(@as(usize, 10), try env.core.readFile(f.id, 0, &buf, 2_300));
+    try std.testing.expectEqualSlices(u8, "hello\x00\x00\x00xy", buf[0..10]);
+    try std.testing.expectEqual(@as(usize, 0), try env.core.readFile(f.id, 20, &buf, 2_400));
+    try std.testing.expectEqual(@as(usize, 4), try env.core.readFile(f.id, 0, buf[0..4], 2_400));
+
+    // blob bytes beyond inode size are invisible
+    try env.core.staging.writeAt(f.current_version_id.?, 100, "ZZ");
+    try std.testing.expectEqual(@as(usize, 10), try env.core.readFile(f.id, 0, &buf, 2_500));
+    try std.testing.expectEqualSlices(u8, "hello\x00\x00\x00xy", buf[0..10]);
+}
+
+test "truncate: shrink, grow sparse, bounds, and fsync" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "hello", 2_000);
+
+    try env.core.truncate(f.id, 3, 2_100);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(f.id, 0, &buf, 2_200));
+    try std.testing.expectEqualStrings("hel", buf[0..3]);
+    try env.core.truncate(f.id, 6, 2_300);
+    try std.testing.expectEqual(@as(usize, 6), try env.core.readFile(f.id, 0, &buf, 2_400));
+    try std.testing.expectEqualSlices(u8, "hel\x00\x00\x00", buf[0..6]);
+    try std.testing.expectEqual(@as(i64, 2_300), (try env.core.getattr(f.id)).mtime_ns);
+
+    try std.testing.expectError(error.TooLarge, env.core.truncate(f.id, std.math.maxInt(i64) + 1, 2_500));
+    try std.testing.expectError(error.TooLarge, env.core.writeFile(f.id, std.math.maxInt(i64) - 1, "ab", 2_500));
+    try std.testing.expectError(error.TooLarge, env.core.writeFile(f.id, std.math.maxInt(i64), "x", 2_500));
+    try std.testing.expectEqual(@as(u64, 6), (try env.core.getattr(f.id)).size); // unchanged
+
+    try env.core.fsyncFile(f.id);
+    try std.testing.expectError(error.IsDir, env.core.writeFile(ROOT_ID, 0, "x", 2_500));
+    try std.testing.expectError(error.IsDir, env.core.truncate(ROOT_ID, 0, 2_500));
+    try std.testing.expectError(error.NotFound, env.core.writeFile(999, 0, "x", 2_500));
+    try std.testing.expectError(error.NotDir, env.core.lookup(f.id, "x"));
+    try std.testing.expectError(error.NotDir, env.core.mkdir(f.id, "x", 0o755, 1000, 1001, 2_500));
+    try std.testing.expectError(error.NotDir, env.core.rmdir(ROOT_ID, "a.txt", 2_500));
+}
+
+test "createFile: failed creation leaves row counts unchanged" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    _ = try env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_100);
+
+    const before = try testRowCounts(&env.core);
+    try std.testing.expectError(error.AlreadyExists, env.core.createFile(ROOT_ID, "a.txt", 0o644, 1000, 1001, 1_200));
+    try std.testing.expectError(error.NotFound, env.core.createFile(999, "b.txt", 0o644, 1000, 1001, 1_300));
+    try std.testing.expectError(error.InvalidName, env.core.createFile(ROOT_ID, "a/b", 0o644, 1000, 1001, 1_400));
+    const after = try testRowCounts(&env.core);
+    try std.testing.expectEqualSlices(i64, &before, &after);
+}
+
+test "file I/O: empty write creates no blob and leaves metadata unchanged" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "e.txt", 0o644, 1000, 1001, 1_100);
+    const vid = f.current_version_id.?;
+
+    try std.testing.expectEqual(@as(usize, 0), try env.core.writeFile(f.id, 0, "", 2_000));
+
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "{d}", .{vid});
+    try std.testing.expectError(
+        error.FileNotFound,
+        env.core.staging.dir.statFile(env.core.io, name, .{}),
+    );
+    const info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u64, 0), info.size);
+    try std.testing.expectEqual(@as(i64, 1_100), info.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 1_100), info.ctime_ns);
+}
+
+fn testRowCounts(core: *Core) ![3]i64 {
+    var stmt = try core.index.db.prepare(
+        "SELECT (SELECT COUNT(*) FROM inodes), (SELECT COUNT(*) FROM dirents), (SELECT COUNT(*) FROM versions)",
+    );
+    defer stmt.finalize();
+    if (!try stmt.step()) return error.Sqlite;
+    return .{ stmt.columnInt64(0), stmt.columnInt64(1), stmt.columnInt64(2) };
 }
