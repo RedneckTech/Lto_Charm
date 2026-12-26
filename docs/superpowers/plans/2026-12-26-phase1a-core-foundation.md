@@ -720,6 +720,7 @@ test "directories: name boundaries and error cases" {
     try std.testing.expectError(error.AlreadyExists, env.core.mkdir(ROOT_ID, long_name[0..255], 0o755, 1000, 1000, 1_200));
     try std.testing.expectError(error.NotFound, env.core.mkdir(999, "x", 0o755, 1000, 1000, 1_200));
 
+    _ = try env.core.mkdir(d255.id, "child", 0o755, 1000, 1000, 1_500);
     try std.testing.expectError(error.NotEmpty, env.core.rmdir(ROOT_ID, long_name[0..255], 1_500));
     const nested = try env.core.mkdir(ROOT_ID, "parent", 0o755, 1000, 1000, 1_500);
     _ = try env.core.mkdir(nested.id, "child", 0o755, 1000, 1000, 1_600);
