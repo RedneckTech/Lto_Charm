@@ -444,8 +444,8 @@ pub const TapeEngine = struct {
                 const record = try self.backend.readRecordAt(self.gpa, tape_offset);
                 defer self.gpa.free(record);
                 const decoded = try format.decodeChunkRecord(record);
-                if (decoded.seq != chunk_seq) return error.InvalidRecord;
-                if (decoded.payload.len != payload_len) return error.InvalidRecord;
+                if (decoded.seq != chunk_seq) return error.ChecksumMismatch;
+                if (decoded.payload.len != payload_len) return error.ChecksumMismatch;
                 if (!std.mem.eql(u8, &format.payloadHash(decoded.payload), &checksum)) {
                     return error.ChecksumMismatch;
                 }
@@ -1996,4 +1996,62 @@ test "promoteArchivedForEdit: creates new staged version, moves blob, keeps old 
     );
     try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(v2));
     try std.testing.expect(!(try namespace.getVersionInfo(&env.core.index, v1)).staged_copy);
+}
+
+test "recall: chunk metadata mismatch fails with ChecksumMismatch" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "hello", "hello", 2_000);
+    const vid = file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+
+    // Tamper only the chunks metadata; the tape record itself remains valid.
+    try env.core.index.db.exec("UPDATE chunks SET payload_len = payload_len + 1");
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expect(!info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+    }
+
+    try env.core.index.db.exec("UPDATE chunks SET payload_len = payload_len - 1, seq = seq + 1");
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_000),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expect(!info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+    }
+
+    // Restoring metadata makes recall succeed cleanly.
+    try env.core.index.db.exec("UPDATE chunks SET seq = seq - 1");
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 5_000);
+    const info = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expect(info.staged_copy);
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.staging.readAt(vid, 0, buf[0..5]));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
 }
