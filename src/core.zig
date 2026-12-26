@@ -16,8 +16,61 @@ const tape_jobs = @import("tape/jobs.zig");
 const tape_types = @import("tape/types.zig");
 const TapeEngine = @import("tape/engine.zig").TapeEngine;
 const TapePolicy = @import("tape/engine.zig").TapePolicy;
+const Emulator = @import("tape/emulator.zig").Emulator;
 const TapeBackend = @import("tape/backend.zig").TapeBackend;
 const TapeInfo = tape_types.TapeInfo;
+
+const JobError = error{
+    AlreadyExists,
+    ChecksumMismatch,
+    CorruptRecord,
+    DriveEmpty,
+    DriveOccupied,
+    EraseFailed,
+    FileNotFound,
+    InvalidArgument,
+    InvalidBarcode,
+    InvalidMagic,
+    InvalidName,
+    InvalidRecord,
+    InvalidSlot,
+    InvalidState,
+    InvalidTapeState,
+    IsDir,
+    JobNotFound,
+    NameTooLong,
+    NotDir,
+    NotEmpty,
+    NotFile,
+    NotFound,
+    NotSupported,
+    NotSymlink,
+    NoUsableTape,
+    PathAlreadyExists,
+    PayloadTooLarge,
+    ReadFailed,
+    RecordNotFound,
+    SchemaTooNew,
+    SlotEmpty,
+    Sqlite,
+    TapeFull,
+    TapeMissing,
+    TapeNotFound,
+    TapeNotReclaimable,
+    TapeTooSmall,
+    TapeUnavailable,
+    TooLarge,
+    Truncated,
+    UnsupportedVersion,
+    WriteFailed,
+};
+
+fn jobErrorFromName(name: []const u8) anyerror {
+    inline for (@typeInfo(JobError).error_set.error_names.?) |error_name| {
+        if (std.mem.eql(u8, error_name, name)) return @field(anyerror, error_name);
+    }
+    return error.JobFailed;
+}
 
 pub const Core = struct {
     gpa: std.mem.Allocator,
@@ -88,11 +141,30 @@ pub const Core = struct {
                     if (ran == 0) break;
                 },
                 .done => return,
-                .failed => return error.InvalidState,
+                .failed => {
+                    var stmt = try self.index.db.prepare(
+                        "SELECT last_error FROM jobs WHERE id = ?1",
+                    );
+                    defer stmt.finalize();
+                    try stmt.bindInt64(1, @intCast(job_id));
+                    if (!try stmt.step()) return error.JobNotFound;
+                    if (stmt.columnIsNull(0)) return error.InvalidState;
+                    return jobErrorFromName(stmt.columnText(0));
+                },
             }
         }
         const final_state = try tape_jobs.getState(&self.index, job_id);
         if (final_state != .done) return error.InvalidState;
+    }
+
+    fn ensureRecalled(self: *Core, version_id: u64, now_ns: i64) !void {
+        if (self.tape == null) return error.NoTapeBackend;
+        const job_id = try self.requestJob(.recall, version_id, now_ns);
+        try self.waitForJob(job_id, now_ns);
+    }
+
+    fn drainPendingJobs(self: *Core, now_ns: i64) !void {
+        while (try self.runPendingJobs(now_ns, 64) > 0) {}
     }
 
     pub fn listTapes(self: *Core, allocator: std.mem.Allocator) ![]TapeInfo {
@@ -232,6 +304,14 @@ pub const Core = struct {
         now_ns: i64,
     ) !usize {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
+        const version = try namespace.getVersionInfo(&self.index, target.version_id);
+        switch (version.state) {
+            .archived => {
+                if (!version.staged_copy) try self.ensureRecalled(target.version_id, now_ns);
+            },
+            .staged => {},
+            .dead => return error.InvalidState,
+        }
         if (offset >= target.inode.size) return 0;
 
         const remaining = target.inode.size - offset;
@@ -256,9 +336,26 @@ pub const Core = struct {
         if (offset > max_size or len > max_size - offset) return error.TooLarge;
         if (bytes.len == 0) return 0;
 
-        try self.staging.writeAt(target.version_id, offset, bytes);
+        const version = try namespace.getVersionInfo(&self.index, target.version_id);
+        var version_id = target.version_id;
+        switch (version.state) {
+            .archived => {
+                const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+                if (!version.staged_copy) try self.ensureRecalled(version_id, now_ns);
+                version_id = try engine.promoteArchivedForEdit(
+                    &self.index,
+                    &self.staging,
+                    inode_id,
+                    now_ns,
+                );
+            },
+            .staged => {},
+            .dead => return error.InvalidState,
+        }
+
+        try self.staging.writeAt(version_id, offset, bytes);
         const new_size = @max(target.inode.size, offset + len);
-        try namespace.setFileSize(&self.index, inode_id, target.version_id, new_size, now_ns);
+        try namespace.setFileSize(&self.index, inode_id, version_id, new_size, now_ns);
         return bytes.len;
     }
 
@@ -266,8 +363,57 @@ pub const Core = struct {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
         if (size > @as(u64, @intCast(std.math.maxInt(i64)))) return error.TooLarge;
 
-        try self.staging.truncate(target.version_id, size);
-        try namespace.setFileSize(&self.index, inode_id, target.version_id, size, now_ns);
+        const version = try namespace.getVersionInfo(&self.index, target.version_id);
+        var version_id = target.version_id;
+        switch (version.state) {
+            .archived => {
+                const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+                if (!version.staged_copy) try self.ensureRecalled(version_id, now_ns);
+                version_id = try engine.promoteArchivedForEdit(
+                    &self.index,
+                    &self.staging,
+                    inode_id,
+                    now_ns,
+                );
+            },
+            .staged => {},
+            .dead => return error.InvalidState,
+        }
+
+        try self.staging.truncate(version_id, size);
+        try namespace.setFileSize(&self.index, inode_id, version_id, size, now_ns);
+    }
+
+    pub fn evictCleanRecall(self: *Core, inode_id: u64) !void {
+        const target = try namespace.requireFileTarget(&self.index, inode_id);
+        const version = try namespace.getVersionInfo(&self.index, target.version_id);
+        if (version.state == .archived and version.staged_copy) {
+            try self.staging.remove(target.version_id);
+            try self.index.db.begin();
+            errdefer self.index.db.rollback();
+            try namespace.setStagedCopy(&self.index, target.version_id, false);
+            try self.index.db.commit();
+        }
+    }
+
+    pub fn runMaintenance(self: *Core, now_ns: i64) !void {
+        const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+
+        const usage = try self.stagingUsageBytes();
+        if (usage >= engine.policy.staging_high_watermark_bytes) {
+            _ = try self.requestJob(.seal_pressure, null, now_ns);
+        }
+        if (try engine.hasIdleStaged(&self.index, now_ns)) {
+            _ = try self.requestJob(.seal_idle, null, now_ns);
+        }
+        try self.drainPendingJobs(now_ns);
+
+        const candidates = try engine.reclaimCandidates(&self.index, self.gpa, now_ns);
+        defer self.gpa.free(candidates);
+        for (candidates) |tape_id| {
+            _ = try self.requestJob(.reclaim, tape_id, now_ns);
+        }
+        try self.drainPendingJobs(now_ns);
     }
 
     pub fn fsyncFile(self: *Core, inode_id: u64) !void {
@@ -1143,6 +1289,321 @@ test "core tape: APIs return NoTapeBackend when no backend is configured" {
     try std.testing.expectError(error.NoTapeBackend, env.core.requestJob(.seal_pressure, null, 1_100));
     try std.testing.expectError(error.NoTapeBackend, env.core.runPendingJobs(1_100, 1));
     try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+}
+
+test "core: read archived file recalls clean copy; evict removes it and reread recalls" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 100_000, .{});
+    defer env.deinit();
+
+    try env.core.initializeTape("T1", 1_000);
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1000, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_100);
+    const vid = f.current_version_id.?;
+
+    const job = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 10));
+    try std.testing.expectEqual(
+        tape_types.JobState.done,
+        try tape_jobs.getState(&env.core.index, job),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.archived, info.state);
+        try std.testing.expect(!info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 3_000));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.archived, info.state);
+        try std.testing.expect(info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 5), try env.core.stagingUsageBytes());
+
+    try env.core.evictCleanRecall(f.id);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expect(!(try namespace.getVersionInfo(&env.core.index, vid)).staged_copy);
+
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 4_000));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    try std.testing.expect((try namespace.getVersionInfo(&env.core.index, vid)).staged_copy);
+}
+
+test "core: write and truncate of archived file promote to staged version, old live until seal" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 100_000, .{});
+    defer env.deinit();
+
+    try env.core.initializeTape("T1", 1_000);
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1000, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_100);
+    const v1 = f.current_version_id.?;
+
+    _ = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 10));
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, v1);
+        try std.testing.expectEqual(VersionState.archived, info.state);
+        try std.testing.expect(!info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    try std.testing.expectEqual(@as(usize, 2), try env.core.writeFile(f.id, 1, "XY", 3_000));
+    const v2 = (try env.core.getattr(f.id)).current_version_id.?;
+    try std.testing.expect(v2 != v1);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 3_100));
+    try std.testing.expectEqualStrings("hXYlo", buf[0..5]);
+    {
+        const info1 = try namespace.getVersionInfo(&env.core.index, v1);
+        try std.testing.expectEqual(VersionState.archived, info1.state);
+        try std.testing.expect(!info1.staged_copy);
+        const info2 = try namespace.getVersionInfo(&env.core.index, v2);
+        try std.testing.expectEqual(VersionState.staged, info2.state);
+        try std.testing.expect(info2.staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), info2.size);
+    }
+    try std.testing.expectEqual(@as(u64, 5), try env.core.stagingUsageBytes());
+
+    _ = try env.core.requestJob(.seal_pressure, null, 3_200);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(3_200, 10));
+    {
+        const info1 = try namespace.getVersionInfo(&env.core.index, v1);
+        try std.testing.expectEqual(VersionState.dead, info1.state);
+        const info2 = try namespace.getVersionInfo(&env.core.index, v2);
+        try std.testing.expectEqual(VersionState.archived, info2.state);
+        try std.testing.expect(!info2.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expect(try testVersionExtentCount(&env.core, v1) > 0);
+
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 3_300));
+    try std.testing.expectEqualStrings("hXYlo", buf[0..5]);
+    try env.core.evictCleanRecall(f.id);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    try env.core.truncate(f.id, 3, 4_000);
+    const v3 = (try env.core.getattr(f.id)).current_version_id.?;
+    try std.testing.expect(v3 != v2);
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(f.id, 0, &buf, 4_100));
+    try std.testing.expectEqualStrings("hXY", buf[0..3]);
+
+    _ = try env.core.requestJob(.seal_pressure, null, 4_200);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(4_200, 10));
+    {
+        const info2 = try namespace.getVersionInfo(&env.core.index, v2);
+        try std.testing.expectEqual(VersionState.dead, info2.state);
+        const info3 = try namespace.getVersionInfo(&env.core.index, v3);
+        try std.testing.expectEqual(VersionState.archived, info3.state);
+        try std.testing.expectEqual(@as(u64, 3), info3.size);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(f.id, 0, &buf, 4_300));
+    try std.testing.expectEqualStrings("hXY", buf[0..3]);
+}
+
+test "core: read archived file with missing tape fails TapeMissing, staging untouched; reinsert works" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+
+    var file_id: u64 = 0;
+    var vid: u64 = 0;
+    {
+        const slots = [_]?[]const u8{"T1"};
+        var emulator = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = 100_000,
+        });
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emulator.backend(),
+        });
+        try core.initializeTape("T1", 1_000);
+        const f = try core.createFile(ROOT_ID, "a", 0o644, 1000, 1000, 1_100);
+        file_id = f.id;
+        vid = f.current_version_id.?;
+        _ = try core.writeFile(f.id, 0, "hello", 1_100);
+        _ = try core.requestJob(.seal_pressure, null, 2_000);
+        try std.testing.expectEqual(@as(usize, 1), try core.runPendingJobs(2_000, 10));
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+        core.close();
+        emulator.deinit();
+    }
+    {
+        const slots = [_]?[]const u8{null};
+        var emulator = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = 100_000,
+        });
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 3_000,
+            .tape_backend = emulator.backend(),
+        });
+        {
+            const infos = try core.listTapes(alloc);
+            defer core.freeTapeInfos(alloc, infos);
+            try std.testing.expectEqual(@as(usize, 1), infos.len);
+            try std.testing.expectEqual(tape_types.TapeState.missing, infos[0].state);
+        }
+        var buf: [16]u8 = undefined;
+        try std.testing.expectError(error.TapeMissing, core.readFile(file_id, 0, &buf, 3_100));
+        {
+            const info = try namespace.getVersionInfo(&core.index, vid);
+            try std.testing.expectEqual(VersionState.archived, info.state);
+            try std.testing.expect(!info.staged_copy);
+        }
+        try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
+        core.close();
+        emulator.deinit();
+    }
+    {
+        const slots = [_]?[]const u8{"T1"};
+        var emulator = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = 100_000,
+        });
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 4_000,
+            .tape_backend = emulator.backend(),
+        });
+        var buf: [16]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try core.readFile(file_id, 0, &buf, 4_100));
+        try std.testing.expectEqualStrings("hello", buf[0..5]);
+        core.close();
+        emulator.deinit();
+    }
+}
+
+test "core: runMaintenance seals idle and pressure files and reclaims dead tapes" {
+    const alloc = std.testing.allocator;
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try TapeEnv.init(1_000, &slots, 100_000, .{
+        .chunk_target_bytes = 100,
+        .staging_low_watermark_bytes = 0,
+        .staging_high_watermark_bytes = 10,
+        .seal_idle_ns = 100,
+        .reclaim_dead_percent = 25,
+    });
+    defer env.deinit();
+
+    try env.core.initializeTape("T1", 1_000);
+    try env.core.initializeTape("T2", 1_000);
+
+    const a_bytes = "0123456789012345678901234567890123456789";
+    const a = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1000, 1_000);
+    _ = try env.core.writeFile(a.id, 0, a_bytes, 1_000);
+    const a_vid = a.current_version_id.?;
+
+    try env.core.runMaintenance(2_000);
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, a_vid);
+        try std.testing.expectEqual(VersionState.archived, info.state);
+        try std.testing.expect(!info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 40), infos[0].used_bytes);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[1].state);
+    }
+
+    const b_bytes = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const b = try env.core.createFile(ROOT_ID, "b", 0o644, 1000, 1000, 2_000);
+    _ = try env.core.writeFile(b.id, 0, b_bytes, 2_000);
+    _ = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 10));
+    try env.core.unlink(ROOT_ID, "b", 2_100);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    try env.core.runMaintenance(3_000);
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].used_bytes);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 40), infos[1].used_bytes);
+    }
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.readFile(a.id, 0, &buf, 4_000));
+    try std.testing.expectEqualStrings(a_bytes, buf[0..40]);
+    try env.core.evictCleanRecall(a.id);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(usize, 40), try env.core.readFile(a.id, 0, &buf, 4_100));
+    try std.testing.expectEqualStrings(a_bytes, buf[0..40]);
+    try env.core.evictCleanRecall(a.id);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    // Watermark pressure: c is fresh (not idle) but crosses the high watermark.
+    const c = try env.core.createFile(ROOT_ID, "c", 0o644, 1000, 1000, 4_200);
+    _ = try env.core.writeFile(c.id, 0, "0123456789", 4_200);
+    const c_vid = c.current_version_id.?;
+    try env.core.runMaintenance(4_250);
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, c_vid);
+        try std.testing.expectEqual(VersionState.archived, info.state);
+        try std.testing.expect(!info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+}
+
+test "core: runMaintenance with no usable tape returns NoUsableTape and keeps staging" {
+    const alloc = std.testing.allocator;
+    const slots = [_]?[]const u8{"U1"};
+    var env = try TapeEnv.init(1_000, &slots, 10_000, .{ .seal_idle_ns = 0 });
+    defer env.deinit();
+
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1000, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_100);
+    const vid = f.current_version_id.?;
+
+    try std.testing.expectError(error.NoUsableTape, env.core.runMaintenance(2_000));
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.staged, info.state);
+        try std.testing.expect(info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 3), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(vid));
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.staging.readAt(vid, 0, buf[0..3]));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 1), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+    }
+}
+
+fn testVersionExtentCount(core: *Core, version_id: u64) !i64 {
+    var stmt = try core.index.db.prepare("SELECT COUNT(*) FROM extents WHERE version_id = ?1");
+    defer stmt.finalize();
+    try stmt.bindInt64(1, @intCast(version_id));
+    if (!try stmt.step()) return error.Sqlite;
+    return stmt.columnInt64(0);
 }
 
 fn testRowCounts(core: *Core) ![3]i64 {
