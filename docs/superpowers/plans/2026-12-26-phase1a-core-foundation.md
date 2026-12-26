@@ -162,16 +162,14 @@ git commit -m "chore: scaffold Zig 0.17.1 project with test step"
 - Test: `src/sqlite.zig`
 
 **Interfaces:**
-- Produces: `@cImport` access to `sqlite3.h` inside module `lto_charm`; `vendor/sqlite/VERSION` = `3.46.1`.
+- Produces: build-time translated SQLite bindings importable as `@import("sqlite_c")` inside module `lto_charm` (Zig 0.17.1 has no `@cImport`); `vendor/sqlite/VERSION` = `3.46.1`.
 
 - [ ] **Step 1: Write the failing smoke test**
 
 `src/sqlite.zig`:
 ```zig
 const std = @import("std");
-const c = @cImport({
-    @cInclude("sqlite3.h");
-});
+const c = @import("sqlite_c");
 
 test "sqlite: vendored library version is 3.46.1" {
     try std.testing.expectEqualStrings("3.46.1", std.mem.span(c.sqlite3_libversion()));
@@ -183,7 +181,7 @@ test {
     _ = @import("sqlite.zig");
 }
 ```
-Run `zig build test`; expected: FAIL (missing `sqlite3.h`).
+Run `zig build test`; expected: FAIL (module `sqlite_c` is not wired into the build yet; Zig 0.17.1 rejects `@cImport`, so bindings must come from build-time translate-c).
 
 - [ ] **Step 2: Fetch and vendor the pinned amalgamation**
 
@@ -211,6 +209,17 @@ mod.addCSourceFile(.{
         "-DSQLITE_DQS=0",
     },
 });
+
+const sqlite_c = b.addTranslateC(.{
+    .root_source_file = b.path("vendor/sqlite/sqlite3.h"),
+    .target = target,
+    .optimize = optimize,
+});
+sqlite_c.addIncludePath(b.path("vendor/sqlite"));
+sqlite_c.defineCMacroRaw("SQLITE_THREADSAFE=1");
+sqlite_c.defineCMacroRaw("SQLITE_OMIT_LOAD_EXTENSION=1");
+sqlite_c.defineCMacroRaw("SQLITE_DQS=0");
+mod.addImport("sqlite_c", sqlite_c.createModule());
 ```
 In `build.zig.zon` add `"vendor",` to `.paths`.
 
@@ -236,6 +245,7 @@ git commit -m "build: vendor SQLite 3.46.1 amalgamation"
 - Test: `src/sqlite.zig`
 
 **Interfaces:**
+- `src/sqlite.zig` starts with `const c = @import("sqlite_c");` (the translated bindings module produced by Task 2; Zig 0.17.1 has no `@cImport`).
 - Produces in `src/sqlite.zig`:
 ```zig
 pub const Error = error{ Sqlite, Busy, Locked, Constraint, Full, Corrupt, CantOpen, ReadOnly, IoError };
@@ -306,7 +316,7 @@ Expected: FAIL / compile errors because `Db`, `Stmt`, `tmpPath` are not defined.
 Implementation requirements:
 - `Db.open`: `sqlite3_open_v2(path.ptr, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null)`; on failure close any handle and map the code; then run via `exec`: `PRAGMA busy_timeout=5000`, `PRAGMA foreign_keys=ON`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`. On error close before returning.
 - Map primary SQLite result codes (`code & 0xff`): `SQLITE_BUSY`/`SQLITE_LOCKED` -> `Busy`/`Locked`, `SQLITE_CONSTRAINT` -> `Constraint`, `SQLITE_FULL` -> `Full`, `SQLITE_CORRUPT`/`SQLITE_NOTADB` -> `Corrupt`, `SQLITE_CANTOPEN` -> `CantOpen`, `SQLITE_READONLY` -> `ReadOnly`, `SQLITE_IOERR` -> `IoError`, everything else -> `Sqlite`.
-- `str = []const u8` and decide whether to call `sqlite3_bind_blob64`/`sqlite3_bind_text`; use `SQLITE_TRANSIENT` so SQLite copies the bytes (define a Zig `transient` helper if `@cImport` cannot translate the macro). Lengths `@intCast` (SQLite uses `c_int`).
+- `str = []const u8` and decide whether to call `sqlite3_bind_blob64`/`sqlite3_bind_text`; use `SQLITE_TRANSIENT` so SQLite copies the bytes (define a Zig `transient` helper if the translated `sqlite_c` bindings do not expose the macro as a value). Lengths `@intCast` (SQLite uses `c_int`).
 - `Stmt.prepare` uses `sqlite3_prepare_v2(handle, sql.ptr, @intCast(sql.len), &raw, null)`; null raw statement -> `error.Sqlite`.
 - `columnText/Blob` return slices valid until the next `step`/`reset`/`finalize`; callers must copy before advancing.
 - `rollback` only executes `ROLLBACK` when `inTransaction()`; `commit`/`rollback` use the same mapper.
