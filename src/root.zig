@@ -21,4 +21,5 @@ test {
     _ = @import("namespace.zig");
     _ = @import("tape/types.zig");
     _ = @import("tape/emulator.zig");
+    _ = @import("tape/format.zig");
 }
