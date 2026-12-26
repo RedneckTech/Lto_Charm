@@ -11,6 +11,7 @@ const backend_mod = @import("backend.zig");
 const TapeBackend = backend_mod.TapeBackend;
 const emulator = @import("emulator.zig");
 const format = @import("format.zig");
+const jobs = @import("jobs.zig");
 const types = @import("types.zig");
 
 pub const TapePolicy = struct {
@@ -29,6 +30,32 @@ pub const TapeEngine = struct {
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator, backend: TapeBackend, policy: TapePolicy) TapeEngine {
         return .{ .io = io, .gpa = gpa, .backend = backend, .policy = policy };
+    }
+
+    pub fn executeJob(
+        self: *TapeEngine,
+        idx: *Index,
+        staging: *Staging,
+        job: jobs.Job,
+        now_ns: i64,
+    ) !void {
+        switch (job.kind) {
+            .recall => {
+                const target = job.target_id orelse return error.InvalidState;
+                try self.recallVersion(idx, staging, target, now_ns);
+            },
+            .seal_pressure => _ = try self.sealEligible(idx, staging, now_ns, .pressure),
+            .seal_idle => _ = try self.sealEligible(idx, staging, now_ns, .idle),
+            .reclaim => {
+                const target = job.target_id orelse return error.InvalidState;
+                try self.reclaimTape(idx, staging, target, now_ns);
+            },
+            .inventory => try self.scanInventory(idx, now_ns),
+            .tape_init => {
+                const target = job.target_id orelse return error.InvalidState;
+                try self.initializeTapeById(idx, target, now_ns);
+            },
+        }
     }
 
     pub fn scanInventory(self: *TapeEngine, idx: *Index, now_ns: i64) !void {

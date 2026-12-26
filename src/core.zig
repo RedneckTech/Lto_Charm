@@ -11,17 +11,27 @@ const Staging = @import("staging.zig").Staging;
 const namespace = @import("namespace.zig");
 const test_support = @import("test_support.zig");
 const TestEnv = test_support.TestEnv;
+const TapeEnv = test_support.TapeEnv;
+const tape_jobs = @import("tape/jobs.zig");
+const tape_types = @import("tape/types.zig");
+const TapeEngine = @import("tape/engine.zig").TapeEngine;
+const TapePolicy = @import("tape/engine.zig").TapePolicy;
+const TapeBackend = @import("tape/backend.zig").TapeBackend;
+const TapeInfo = tape_types.TapeInfo;
 
 pub const Core = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     index: Index,
     staging: Staging,
+    tape: ?TapeEngine = null,
 
     pub const Options = struct {
         index_path: []const u8,
         staging_root: []const u8,
         now_ns: i64,
+        tape_backend: ?TapeBackend = null,
+        tape_policy: TapePolicy = .{},
     };
 
     pub fn open(io: std.Io, gpa: std.mem.Allocator, options: Options) !Core {
@@ -31,18 +41,92 @@ pub const Core = struct {
         });
         errdefer index.close();
 
-        const staging = try Staging.init(io, options.staging_root);
+        var staging = try Staging.init(io, options.staging_root);
+        errdefer staging.deinit();
+
+        var tape: ?TapeEngine = null;
+        if (options.tape_backend) |backend| {
+            var engine = TapeEngine.init(io, gpa, backend, options.tape_policy);
+            _ = try tape_jobs.recoverInterrupted(&index, options.now_ns);
+            try engine.scanInventory(&index, options.now_ns);
+            tape = engine;
+        }
+
         return .{
             .gpa = gpa,
             .io = io,
             .index = index,
             .staging = staging,
+            .tape = tape,
         };
     }
 
     pub fn close(self: *Core) void {
         self.staging.deinit();
         self.index.close();
+    }
+
+    pub fn refreshInventory(self: *Core, now_ns: i64) !void {
+        const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+        try engine.scanInventory(&self.index, now_ns);
+    }
+
+    pub fn initializeTape(self: *Core, barcode: []const u8, now_ns: i64) !void {
+        const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+        try self.refreshInventory(now_ns);
+        const tape_id = (try engine.tapeIdByBarcode(&self.index, barcode)) orelse return error.TapeNotFound;
+        const job_id = try self.requestJob(.tape_init, tape_id, now_ns);
+        try self.waitForJob(job_id, now_ns);
+    }
+
+    fn waitForJob(self: *Core, job_id: u64, now_ns: i64) !void {
+        while (true) {
+            const state = try tape_jobs.getState(&self.index, job_id);
+            switch (state) {
+                .pending, .running => {
+                    const ran = try self.runPendingJobs(now_ns, 1);
+                    if (ran == 0) break;
+                },
+                .done => return,
+                .failed => return error.InvalidState,
+            }
+        }
+        const final_state = try tape_jobs.getState(&self.index, job_id);
+        if (final_state != .done) return error.InvalidState;
+    }
+
+    pub fn listTapes(self: *Core, allocator: std.mem.Allocator) ![]TapeInfo {
+        const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+        return engine.listTapes(&self.index, allocator);
+    }
+
+    pub fn freeTapeInfos(self: *Core, allocator: std.mem.Allocator, infos: []TapeInfo) void {
+        _ = self;
+        tape_types.freeTapeInfos(allocator, infos);
+    }
+
+    pub fn requestJob(self: *Core, kind: tape_types.JobKind, target_id: ?u64, now_ns: i64) !u64 {
+        if (self.tape == null) return error.NoTapeBackend;
+        return tape_jobs.enqueue(&self.index, kind, target_id, now_ns);
+    }
+
+    pub fn runPendingJobs(self: *Core, now_ns: i64, limit: usize) !usize {
+        const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
+        var count: usize = 0;
+        while (count < limit) {
+            const job = (try tape_jobs.takeNext(&self.index, now_ns)) orelse break;
+            engine.executeJob(&self.index, &self.staging, job, now_ns) catch |err| {
+                try tape_jobs.fail(&self.index, job.id, now_ns, @errorName(err));
+                return err;
+            };
+            try tape_jobs.complete(&self.index, job.id, now_ns);
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn stagingUsageBytes(self: *Core) !u64 {
+        return self.staging.usageBytes();
     }
 
     pub fn getattr(self: *Core, inode_id: u64) !Inode {
@@ -884,6 +968,181 @@ test "core: namespace and staged data survive close and reopen" {
         try std.testing.expectEqual(@as(usize, 10), try core.readFile(file_id, 0, &buf, 10_000));
         try std.testing.expectEqualSlices(u8, "hello\x00\x00\x00xy", buf[0..10]);
     }
+}
+
+test "core tape plumbing: open scans inventory, initializeTape, listTapes, request/run jobs" {
+    const alloc = std.testing.allocator;
+    const slots = [_]?[]const u8{ null, "T1" };
+    var env = try TapeEnv.init(1_000, &slots, 10_000, .{});
+    defer env.deinit();
+
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 1), infos.len);
+        try std.testing.expectEqualStrings("T1", infos[0].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+        try std.testing.expectEqual(@as(?u32, 2), infos[0].slot);
+        try std.testing.expect(infos[0].tape_uuid == null);
+        try std.testing.expectEqual(@as(u64, 0), infos[0].capacity_bytes);
+    }
+
+    try env.core.initializeTape("T1", 1_100);
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 1), infos.len);
+        try std.testing.expectEqualStrings("T1", infos[0].barcode);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[0].state);
+        try std.testing.expect(infos[0].tape_uuid != null);
+        try std.testing.expectEqual(@as(?u32, 2), infos[0].slot);
+        try std.testing.expectEqual(@as(u64, 10_000), infos[0].capacity_bytes);
+        try std.testing.expectEqual(@as(i64, 1_100), infos[0].created_ns);
+        try std.testing.expectEqual(@as(i64, 1_100), infos[0].updated_ns);
+    }
+
+    try std.testing.expectError(error.TapeNotFound, env.core.initializeTape("MISSING", 1_150));
+
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1000, 2_000);
+    _ = try env.core.writeFile(f.id, 0, "abc", 2_000);
+    const vid = f.current_version_id.?;
+    try std.testing.expectEqual(@as(u64, 3), try env.core.stagingUsageBytes());
+
+    const job = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 10));
+
+    try std.testing.expectEqual(
+        VersionState.archived,
+        (try namespace.getVersionInfo(&env.core.index, vid)).state,
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expectEqual(tape_types.JobState.done, try tape_jobs.getState(&env.core.index, job));
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 1), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 3), infos[0].used_bytes);
+    }
+}
+
+test "core tape queue: failure marks job failed and keeps staging; dedup/priority via requestJob" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 10_000, .{});
+    defer env.deinit();
+
+    try env.core.initializeTape("T1", 1_100);
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1000, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_200);
+    const vid = f.current_version_id.?;
+
+    env.emulator.failNextWrites(1);
+    const job = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectError(error.WriteFailed, env.core.runPendingJobs(2_000, 10));
+    try std.testing.expectEqual(tape_types.JobState.failed, try tape_jobs.getState(&env.core.index, job));
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.staged, info.state);
+        try std.testing.expect(info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 3), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(vid));
+    {
+        var buf: [4]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 3), try env.core.staging.readAt(vid, 0, buf[0..3]));
+        try std.testing.expectEqualStrings("abc", buf[0..3]);
+    }
+
+    // seal_idle (priority 30) is queued first, seal_pressure (priority 20) runs before it.
+    const idle_job = try env.core.requestJob(.seal_idle, null, 2_100);
+    const retry = try env.core.requestJob(.seal_pressure, null, 2_100);
+    try std.testing.expect(retry != job);
+    try std.testing.expect(retry != idle_job);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_100, 1));
+    try std.testing.expectEqual(tape_types.JobState.done, try tape_jobs.getState(&env.core.index, retry));
+    try std.testing.expectEqual(tape_types.JobState.pending, try tape_jobs.getState(&env.core.index, idle_job));
+    try std.testing.expectEqual(
+        VersionState.archived,
+        (try namespace.getVersionInfo(&env.core.index, vid)).state,
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_100, 10));
+    try std.testing.expectEqual(tape_types.JobState.done, try tape_jobs.getState(&env.core.index, idle_job));
+
+    const idle_a = try env.core.requestJob(.seal_idle, null, 2_200);
+    const idle_b = try env.core.requestJob(.seal_idle, null, 2_300);
+    try std.testing.expectEqual(idle_a, idle_b);
+    try std.testing.expectEqual(@as(usize, 0), try env.core.runPendingJobs(2_300, 0));
+    try std.testing.expectEqual(tape_types.JobState.pending, try tape_jobs.getState(&env.core.index, idle_a));
+}
+
+test "core tape no usable tape: uninitialized/foreign tapes not auto-used, seal job fails cleanly" {
+    const alloc = std.testing.allocator;
+    const slots = [_]?[]const u8{ "U1", "F1" };
+    var env = try TapeEnv.init(1_000, &slots, 10_000, .{});
+    defer env.deinit();
+
+    try env.core.index.db.exec("UPDATE tapes SET state = 8 WHERE barcode = 'F1'");
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+        try std.testing.expectEqual(tape_types.TapeState.foreign, infos[1].state);
+    }
+
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1000, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_200);
+    const vid = f.current_version_id.?;
+
+    const failed_job = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectError(error.NoUsableTape, env.core.runPendingJobs(2_000, 10));
+    try std.testing.expectEqual(tape_types.JobState.failed, try tape_jobs.getState(&env.core.index, failed_job));
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.staged, info.state);
+        try std.testing.expect(info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 3), try env.core.stagingUsageBytes());
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(vid));
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+        try std.testing.expectEqual(tape_types.TapeState.foreign, infos[1].state);
+    }
+
+    try env.core.initializeTape("U1", 3_000);
+    const seal_job = try env.core.requestJob(.seal_pressure, null, 3_100);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(3_100, 10));
+    try std.testing.expectEqual(tape_types.JobState.done, try tape_jobs.getState(&env.core.index, seal_job));
+    try std.testing.expectEqual(
+        VersionState.archived,
+        (try namespace.getVersionInfo(&env.core.index, vid)).state,
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    {
+        const infos = try env.core.listTapes(alloc);
+        defer env.core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 2), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 3), infos[0].used_bytes);
+        try std.testing.expectEqual(tape_types.TapeState.foreign, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 0), infos[1].used_bytes);
+    }
+}
+
+test "core tape: APIs return NoTapeBackend when no backend is configured" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    try std.testing.expect(env.core.tape == null);
+    try std.testing.expectError(error.NoTapeBackend, env.core.refreshInventory(1_100));
+    try std.testing.expectError(error.NoTapeBackend, env.core.initializeTape("T1", 1_100));
+    try std.testing.expectError(error.NoTapeBackend, env.core.listTapes(std.testing.allocator));
+    try std.testing.expectError(error.NoTapeBackend, env.core.requestJob(.seal_pressure, null, 1_100));
+    try std.testing.expectError(error.NoTapeBackend, env.core.runPendingJobs(1_100, 1));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
 }
 
 fn testRowCounts(core: *Core) ![3]i64 {
