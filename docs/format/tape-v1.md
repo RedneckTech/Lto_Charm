@@ -94,7 +94,7 @@ Encoding rejects `seq == 0` (`InvalidRecord`) and payloads larger than `maxInt(u
 - Backend capacity accounting counts stored record **payload** bytes: for `lto_charm` tapes that is the complete header record (`headerRecordLen(barcode_len)`) plus each complete chunk record (`chunkRecordLen(payload_len)`). Backend framing bytes are not counted. A write that would exceed capacity must fail with `error.TapeFull` without modifying the tape. `remainingBytes()` reports capacity minus stored record bytes.
 - `chunks.payload_len` (and therefore tape `used_bytes`/`live_bytes`) counts only chunk data payload, not chunk headers, checksums, or emulator framing.
 
-Engine ordering is write-first, commit-second: records are written through the backend, then chunk/extent/version/tape metadata is committed in one SQLite transaction, then staging blobs are deleted. A failed tape write leaves staging and index metadata unchanged (although physical records already appended earlier in the same failed operation may remain unreferenced).
+Engine ordering is generally write-first, commit-second: records are written through the backend, then chunk/extent/version/tape metadata is committed in one SQLite transaction, then staging blobs are deleted. A failed seal write leaves staging and version metadata unchanged (although physical records already appended earlier in the same failed operation may remain unreferenced). One exception is cross-tape reclaim: the index transaction commits the new chunk/extent/tape rows before the source tape is physically erased and rewritten with a fresh header. If that post-commit erase or header write fails, the job is still marked failed even though the index already committed (the source row is already `blank` and the target `active`).
 
 ## Emulated library and file layout
 
@@ -149,8 +149,9 @@ Any present cartridge can be explicitly initialised and erased, including `unfor
 
 ### Automatic selection
 
-- Sealing appends to the existing `active` tape if there is one (lowest tape id), otherwise picks the lowest-id `blank` tape with a slot. `unformatted`, `foreign`, `bad`, `missing`, `full`, `needs_reclaim`, and `reclaiming` tapes are never auto-selected.
-- When a chunk record does not fit in the active tape's remaining bytes (or the backend returns `TapeFull`), the sealer marks that tape `full` and rotates to the next `blank` tape. If none exists, the seal job fails with `NoUsableTape`.
+- Sealing appends to the existing `active` tape if there is one (lowest tape id). If that active row has `slot IS NULL`, sealing fails with `TapeMissing` rather than falling back to a blank tape. Only when there is no active row does it pick the lowest-id `blank` tape with a slot. `unformatted`, `foreign`, `bad`, `missing`, `full`, `needs_reclaim`, and `reclaiming` tapes are never auto-selected as new tapes.
+- While acquiring a `blank` candidate, blanks already acquired earlier in the same seal batch are skipped (`findPendingTape`); a backend load/inventory failure for the chosen candidate aborts the seal instead of trying the next blank. If no unacquired `blank` tape with a slot remains, the seal fails with `NoUsableTape`.
+- When a chunk record does not fit in the active tape's remaining bytes (`remaining < encoded_len`) or the backend write returns `TapeFull`, the sealer marks that tape `full` and rotates to the next `blank` tape via the same acquisition rules. Backend errors from `remainingBytes()` other than insufficient space, and write errors other than `TapeFull`, propagate and abort the seal.
 - Reclaim destinations are chosen from `active` tapes first, then `blank` tapes, both by ascending id, excluding the source tape.
 
 ## Sealing, chunk packing, and hole skipping
@@ -213,7 +214,13 @@ dead_bytes * 100 >= used_bytes * reclaim_dead_percent
 
 `reclaimTape(tape_id, now_ns)` repacks the live extents of a `full` or `needs_reclaim` tape and erases the old copy. Steps:
 
-1. Read the tape row. Unknown id is `TapeNotFound`; a tape with no UUID is `InvalidState`; a `missing` tape or one with no slot is `TapeMissing`; any state other than `full` or `needs_reclaim` is `TapeNotReclaimable`. Remember the previous state.
+1. Read the tape row; preflight checks run in this order:
+   - unknown tape id → `TapeNotFound`;
+   - state is `missing` **or** `slot IS NULL` → `TapeMissing`;
+   - state is neither `full` nor `needs_reclaim` → `TapeNotReclaimable`;
+   - `tape_uuid` is `NULL` or not exactly 16 bytes → `InvalidState` (row parsing treats a non-16-byte UUID blob as no UUID, like `NULL`).
+
+   For example, a `blank` tape with `tape_uuid IS NULL` returns `TapeNotReclaimable`, not `InvalidState`, because the state check precedes the UUID check. Remember the previous state.
 2. Set the tape to `reclaiming` (state 6), `updated_ns = now`.
 3. Use a staging scratch blob named `SCRATCH_ID_BASE + tape_id` (`SCRATCH_ID_BASE = 1 << 63`, never a real version id). On any error before commit, restore the previous state and delete the scratch blob.
 4. Collect all old chunk ids for the source tape, and all **live** extents on it (`versions.state != 3`), ordered by chunk id, `chunk_offset`, extent id.

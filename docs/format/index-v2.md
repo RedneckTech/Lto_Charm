@@ -162,7 +162,7 @@ CREATE TABLE tapes (
 | `tape_uuid` | 16-byte tape UUID written in the tape header, or `NULL` before initialisation. `UNIQUE` allows multiple `NULL`s. `listTapes` treats a non-16-byte blob as no UUID. No `CHECK` enforces length. |
 | `state` | Tape state enum (see below). |
 | `capacity_bytes` | Capacity reported by the backend at initialisation (stored record bytes, see tape-v1.md). Default 0 before initialisation. |
-| `slot` | Current library slot (`1..N`), or `NULL` when missing/unknown/not initialised. |
+| `slot` | Last observed library slot (`1..N`) for non-missing tapes; `NULL` when the tape is marked `missing` or has no known slot. Present cartridges update `slot` on inventory scan. `unformatted`, `foreign`, and `bad` tapes are never marked missing, so they retain their last observed slot (if any) when absent. |
 | `next_seq` | Next chunk sequence number to assign on this tape, `>= 1`. |
 | `state_before_missing` | Prior state saved when a known tape disappears from inventory; `NULL` otherwise. No check constraint/FK on the value. |
 | `created_ns` | Tape row creation/initialisation time (updated on explicit re-init; preserved by reclaim). |
@@ -332,4 +332,10 @@ Staged/recall data lives outside SQLite under the staging root:
 - Blobs are created lazily on first non-empty write or non-zero truncate; empty versions have no blob.
 - Writes are positional; sparse holes read as zeroes; reads past EOF return zero bytes.
 - Recall scratch for reclaim uses `<staging_root>/<(1 << 63) + tape_id>` (`SCRATCH_ID_BASE + tape_id`), which is never a real version id; it is removed on success or failure.
-- Blob files are removed only after the corresponding index transaction commits (or after recording `staged_copy = 0` for eviction).
+- Blob files are not uniformly removed after commit; the actual orderings are:
+  - **Seal:** the index transaction commits, then the sealed versions' blobs and any obsolete staged-copy blobs are deleted.
+  - **Unlink / rename-overwrite:** the namespace transaction commits, then `Core` deletes the dead version's staging blob.
+  - **Recall:** extents are written into the staging blob first; the transaction setting `staged_copy = 1` runs afterward. On an error before that transaction, the partially written blob is removed and `staged_copy` stays `0`.
+  - **Evict clean recall:** `Core.evictCleanRecall` deletes the blob **first**, then begins a transaction and clears `staged_copy = 0`. (If the blob removal fails, the transaction is not started and `staged_copy` remains `1`.)
+  - **Edit promotion:** `promoteArchivedForEdit` renames the old archived blob to the new staged version id **before** committing the version switch; an `errdefer` attempts to rename it back if a later step fails before commit.
+  - **Reclaim scratch:** the scratch blob is removed after the index commit on success, or by the error path before commit on failure.
