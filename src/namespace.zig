@@ -435,6 +435,75 @@ pub fn touchAccessTime(idx: *Index, inode_id: u64, now_ns: i64) !void {
     if (idx.db.changes() != 1) return error.NotFound;
 }
 
+pub fn chmod(idx: *Index, inode_id: u64, mode: u16, now_ns: i64) !void {
+    var stmt = try idx.db.prepare(
+        "UPDATE inodes SET mode = ?2, ctime_ns = ?3 WHERE id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    try stmt.bindInt64(2, @intCast(mode & types.PERM_MASK));
+    try stmt.bindInt64(3, now_ns);
+    if (try stmt.step()) return error.Sqlite;
+    if (idx.db.changes() != 1) return error.NotFound;
+}
+
+pub fn chown(
+    idx: *Index,
+    inode_id: u64,
+    uid: ?u32,
+    gid: ?u32,
+    now_ns: i64,
+) !void {
+    // Non-directory inodes lose setuid/setgid on ownership change; directories
+    // keep those bits.
+    const keep_mode_mask: u16 = types.PERM_MASK & ~@as(u16, 0o6000);
+
+    var stmt = try idx.db.prepare(
+        \\UPDATE inodes
+        \\SET uid = COALESCE(?2, uid),
+        \\    gid = COALESCE(?3, gid),
+        \\    mode = CASE WHEN kind != ?4 THEN mode & ?5 ELSE mode END,
+        \\    ctime_ns = ?6
+        \\WHERE id = ?1
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    if (uid) |value| {
+        try stmt.bindInt64(2, @intCast(value));
+    } else {
+        try stmt.bindNull(2);
+    }
+    if (gid) |value| {
+        try stmt.bindInt64(3, @intCast(value));
+    } else {
+        try stmt.bindNull(3);
+    }
+    try stmt.bindInt64(4, @intCast(@backingInt(types.Kind.dir)));
+    try stmt.bindInt64(5, @intCast(keep_mode_mask));
+    try stmt.bindInt64(6, now_ns);
+    if (try stmt.step()) return error.Sqlite;
+    if (idx.db.changes() != 1) return error.NotFound;
+}
+
+pub fn utimens(
+    idx: *Index,
+    inode_id: u64,
+    atime_ns: ?i64,
+    mtime_ns: ?i64,
+    now_ns: i64,
+) !void {
+    var stmt = try idx.db.prepare(
+        "UPDATE inodes SET atime_ns = ?2, mtime_ns = ?3, ctime_ns = ?4 WHERE id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    try stmt.bindInt64(2, atime_ns orelse now_ns);
+    try stmt.bindInt64(3, mtime_ns orelse now_ns);
+    try stmt.bindInt64(4, now_ns);
+    if (try stmt.step()) return error.Sqlite;
+    if (idx.db.changes() != 1) return error.NotFound;
+}
+
 pub fn link(
     idx: *Index,
     parent_id: u64,

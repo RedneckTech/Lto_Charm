@@ -171,6 +171,30 @@ pub const Core = struct {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
         try self.staging.sync(target.version_id);
     }
+
+    pub fn chmod(self: *Core, inode_id: u64, mode: u16, now_ns: i64) !void {
+        return namespace.chmod(&self.index, inode_id, mode, now_ns);
+    }
+
+    pub fn chown(
+        self: *Core,
+        inode_id: u64,
+        uid: ?u32,
+        gid: ?u32,
+        now_ns: i64,
+    ) !void {
+        return namespace.chown(&self.index, inode_id, uid, gid, now_ns);
+    }
+
+    pub fn utimens(
+        self: *Core,
+        inode_id: u64,
+        atime_ns: ?i64,
+        mtime_ns: ?i64,
+        now_ns: i64,
+    ) !void {
+        return namespace.utimens(&self.index, inode_id, atime_ns, mtime_ns, now_ns);
+    }
 };
 
 test "core: root inode metadata and dot lookups" {
@@ -474,6 +498,63 @@ test "link/unlink errors: wrong kinds, duplicates, missing names" {
     try std.testing.expectError(error.NotFound, env.core.unlink(ROOT_ID, "nope", 1_300));
     try std.testing.expectError(error.NotDir, env.core.rmdir(ROOT_ID, "f", 1_300));
     try std.testing.expectError(error.NotDir, env.core.rmdir(ROOT_ID, "s", 1_300));
+}
+
+test "metadata: chmod, chown, and utimens update inode fields" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_100);
+    try env.core.chmod(f.id, 0o6755, 1_200);
+    var info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u16, 0o6755), info.mode);
+    try std.testing.expectEqual(@as(i64, 1_200), info.ctime_ns);
+
+    try env.core.chown(f.id, 2000, null, 1_300);
+    info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u32, 2000), info.uid);
+    try std.testing.expectEqual(@as(u32, 1001), info.gid);
+    try std.testing.expectEqual(@as(u16, 0o755), info.mode); // setuid/setgid cleared on non-dir
+
+    try env.core.utimens(f.id, 5_000, null, 1_400);
+    info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(i64, 5_000), info.atime_ns);
+    try std.testing.expectEqual(@as(i64, 1_400), info.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 1_400), info.ctime_ns);
+
+    const d = try env.core.mkdir(ROOT_ID, "d", 0o2775, 1000, 1001, 1_500);
+    try env.core.chown(d.id, 3000, 3001, 1_600);
+    try std.testing.expectEqual(@as(u16, 0o2775), (try env.core.getattr(d.id)).mode); // dir bits kept
+    try std.testing.expectError(error.NotFound, env.core.chmod(999, 0o600, 1_700));
+    try std.testing.expectError(error.NotFound, env.core.chown(999, 1, 1, 1_700));
+    try std.testing.expectError(error.NotFound, env.core.utimens(999, null, null, 1_700));
+}
+
+test "metadata: defaults, masking, and both-null chown" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_100);
+
+    try env.core.chmod(f.id, 0o7777, 1_200);
+    try std.testing.expectEqual(@as(u16, 0o7777), (try env.core.getattr(f.id)).mode);
+
+    // both-null chown still updates ctime and clears setuid/setgid on non-dir
+    try env.core.chown(f.id, null, null, 1_300);
+    var info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u32, 1000), info.uid);
+    try std.testing.expectEqual(@as(u32, 1001), info.gid);
+    try std.testing.expectEqual(@as(u16, 0o1777), info.mode);
+    try std.testing.expectEqual(@as(i64, 1_300), info.ctime_ns);
+
+    try env.core.chown(f.id, null, 2000, 1_400);
+    info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u32, 1000), info.uid);
+    try std.testing.expectEqual(@as(u32, 2000), info.gid);
+
+    try env.core.utimens(f.id, null, null, 1_500);
+    info = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(i64, 1_500), info.atime_ns);
+    try std.testing.expectEqual(@as(i64, 1_500), info.mtime_ns);
+    try std.testing.expectEqual(@as(i64, 1_500), info.ctime_ns);
 }
 
 fn testRowCounts(core: *Core) ![3]i64 {
