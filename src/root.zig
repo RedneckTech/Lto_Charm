@@ -19,4 +19,6 @@ test {
     _ = @import("staging.zig");
     _ = @import("core.zig");
     _ = @import("namespace.zig");
+    _ = @import("tape/types.zig");
+    _ = @import("tape/emulator.zig");
 }
