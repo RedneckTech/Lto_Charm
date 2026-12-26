@@ -78,6 +78,37 @@ pub const Core = struct {
         return namespace.rmdir(&self.index, parent_id, name, now_ns);
     }
 
+    pub fn link(
+        self: *Core,
+        parent_id: u64,
+        name: []const u8,
+        target_id: u64,
+        now_ns: i64,
+    ) !void {
+        return namespace.link(&self.index, parent_id, name, target_id, now_ns);
+    }
+
+    pub fn symlink(
+        self: *Core,
+        parent_id: u64,
+        name: []const u8,
+        target: []const u8,
+        uid: u32,
+        gid: u32,
+        now_ns: i64,
+    ) !Inode {
+        return namespace.symlink(&self.index, parent_id, name, target, uid, gid, now_ns);
+    }
+
+    pub fn readlink(self: *Core, allocator: std.mem.Allocator, inode_id: u64) ![]u8 {
+        return namespace.readlink(&self.index, allocator, inode_id);
+    }
+
+    pub fn unlink(self: *Core, parent_id: u64, name: []const u8, now_ns: i64) !void {
+        const dead_version_id = try namespace.unlink(&self.index, parent_id, name, now_ns);
+        if (dead_version_id) |version_id| try self.staging.remove(version_id);
+    }
+
     pub fn createFile(
         self: *Core,
         parent_id: u64,
@@ -359,6 +390,90 @@ test "file I/O: empty write creates no blob and leaves metadata unchanged" {
     try std.testing.expectEqual(@as(u64, 0), info.size);
     try std.testing.expectEqual(@as(i64, 1_100), info.mtime_ns);
     try std.testing.expectEqual(@as(i64, 1_100), info.ctime_ns);
+}
+
+test "hard links: shared content survives unlinking one name" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_200);
+    try env.core.link(ROOT_ID, "b", f.id, 1_300);
+
+    try std.testing.expectEqual(@as(u32, 2), (try env.core.getattr(f.id)).nlink);
+    try std.testing.expectEqual(f.id, try env.core.lookup(ROOT_ID, "b"));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(f.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+
+    try env.core.unlink(ROOT_ID, "a", 1_500);
+    try std.testing.expectEqual(@as(u32, 1), (try env.core.getattr(f.id)).nlink);
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(f.current_version_id.?));
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(f.id, 0, &buf, 1_600));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+}
+
+test "unlink: last link marks version dead and removes staging blob" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "abc", 1_200);
+    const vid = f.current_version_id.?;
+    try env.core.unlink(ROOT_ID, "a", 1_300);
+    try std.testing.expectError(error.NotFound, env.core.lookup(ROOT_ID, "a"));
+    try std.testing.expectError(error.NotFound, env.core.getattr(f.id));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+
+    var version_row = try env.core.index.db.prepare(
+        "SELECT state, inode_id FROM versions WHERE id = ?1",
+    );
+    defer version_row.finalize();
+    try version_row.bindInt64(1, @intCast(vid));
+    try std.testing.expectEqual(true, try version_row.step());
+    try std.testing.expectEqual(
+        @as(i64, @intCast(@backingInt(VersionState.dead))),
+        version_row.columnInt64(0),
+    );
+    try std.testing.expect(version_row.columnIsNull(1));
+}
+
+test "symlink/readlink: target round-trip and kind checks" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const s = try env.core.symlink(ROOT_ID, "s", "target/path", 1000, 1001, 1_100);
+    try std.testing.expectEqual(Kind.symlink, s.kind);
+    try std.testing.expectEqual(@as(u16, 0o777), s.mode);
+    try std.testing.expectEqual(@as(u64, 11), s.size);
+    try std.testing.expectEqual(@as(?u64, null), s.current_version_id);
+
+    const got = try env.core.readlink(std.testing.allocator, s.id);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("target/path", got);
+
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_200);
+    try std.testing.expectError(error.NotSymlink, env.core.readlink(std.testing.allocator, f.id));
+    var small_buf: [4]u8 = undefined;
+    try std.testing.expectError(error.NotFile, env.core.readFile(s.id, 0, &small_buf, 1_300));
+    try std.testing.expectError(error.InvalidArgument, env.core.symlink(ROOT_ID, "bad", "a\x00b", 1000, 1001, 1_300));
+    var huge: [4097]u8 = undefined;
+    for (&huge) |*c| c.* = 'x';
+    try std.testing.expectError(error.InvalidArgument, env.core.symlink(ROOT_ID, "huge", &huge, 1000, 1001, 1_300));
+}
+
+test "link/unlink errors: wrong kinds, duplicates, missing names" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1001, 1_100);
+    const d = try env.core.mkdir(ROOT_ID, "d", 0o755, 1000, 1001, 1_100);
+    const s = try env.core.symlink(ROOT_ID, "s", "f", 1000, 1001, 1_100);
+    try env.core.link(ROOT_ID, "dup", f.id, 1_200);
+    try std.testing.expectError(error.AlreadyExists, env.core.link(ROOT_ID, "dup", f.id, 1_300));
+    try std.testing.expectError(error.IsDir, env.core.link(ROOT_ID, "ld", d.id, 1_300));
+    try std.testing.expectError(error.NotSupported, env.core.link(ROOT_ID, "ls", s.id, 1_300));
+    try std.testing.expectError(error.NotFound, env.core.link(ROOT_ID, "lm", 999, 1_300));
+    try std.testing.expectError(error.IsDir, env.core.unlink(ROOT_ID, "d", 1_300));
+    try std.testing.expectError(error.NotFound, env.core.unlink(ROOT_ID, "nope", 1_300));
+    try std.testing.expectError(error.NotDir, env.core.rmdir(ROOT_ID, "f", 1_300));
+    try std.testing.expectError(error.NotDir, env.core.rmdir(ROOT_ID, "s", 1_300));
 }
 
 fn testRowCounts(core: *Core) ![3]i64 {

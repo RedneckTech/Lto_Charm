@@ -434,3 +434,253 @@ pub fn touchAccessTime(idx: *Index, inode_id: u64, now_ns: i64) !void {
     if (try stmt.step()) return error.Sqlite;
     if (idx.db.changes() != 1) return error.NotFound;
 }
+
+pub fn link(
+    idx: *Index,
+    parent_id: u64,
+    name: []const u8,
+    target_id: u64,
+    now_ns: i64,
+) !void {
+    try validateName(name, false);
+
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    const parent = try getInode(idx, parent_id);
+    if (parent.kind != .dir) return error.NotDir;
+
+    const target = try getInode(idx, target_id);
+    switch (target.kind) {
+        .file => {},
+        .dir => return error.IsDir,
+        .symlink => return error.NotSupported,
+    }
+
+    {
+        var existing = try idx.db.prepare("SELECT 1 FROM dirents WHERE parent_id = ?1 AND name = ?2");
+        defer existing.finalize();
+        try existing.bindInt64(1, try toSqlId(parent_id));
+        try existing.bindBlob(2, name);
+        if (try existing.step()) return error.AlreadyExists;
+    }
+
+    {
+        var insert_dirent = try idx.db.prepare(
+            "INSERT INTO dirents (parent_id, name, child_id) VALUES (?1, ?2, ?3)",
+        );
+        defer insert_dirent.finalize();
+        try insert_dirent.bindInt64(1, try toSqlId(parent_id));
+        try insert_dirent.bindBlob(2, name);
+        try insert_dirent.bindInt64(3, try toSqlId(target_id));
+        if (try insert_dirent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.Sqlite;
+    }
+
+    {
+        var update_target = try idx.db.prepare(
+            "UPDATE inodes SET nlink = nlink + 1, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_target.finalize();
+        try update_target.bindInt64(1, try toSqlId(target_id));
+        try update_target.bindInt64(2, now_ns);
+        if (try update_target.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    {
+        var update_parent = try idx.db.prepare(
+            "UPDATE inodes SET mtime_ns = ?2, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_parent.finalize();
+        try update_parent.bindInt64(1, try toSqlId(parent_id));
+        try update_parent.bindInt64(2, now_ns);
+        if (try update_parent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    try idx.db.commit();
+}
+
+pub fn symlink(
+    idx: *Index,
+    parent_id: u64,
+    name: []const u8,
+    target: []const u8,
+    uid: u32,
+    gid: u32,
+    now_ns: i64,
+) !types.Inode {
+    try validateName(name, false);
+    if (target.len > types.MAX_SYMLINK_BYTES) return error.InvalidArgument;
+    if (std.mem.indexOfAny(u8, target, "\x00") != null) return error.InvalidArgument;
+
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    const parent = try getInode(idx, parent_id);
+    if (parent.kind != .dir) return error.NotDir;
+
+    {
+        var existing = try idx.db.prepare("SELECT 1 FROM dirents WHERE parent_id = ?1 AND name = ?2");
+        defer existing.finalize();
+        try existing.bindInt64(1, try toSqlId(parent_id));
+        try existing.bindBlob(2, name);
+        if (try existing.step()) return error.AlreadyExists;
+    }
+
+    var inode_id: u64 = undefined;
+    {
+        var insert_inode = try idx.db.prepare(
+            \\INSERT INTO inodes (
+            \\    kind, mode, uid, gid, nlink, size,
+            \\    atime_ns, mtime_ns, ctime_ns, symlink_target, current_version_id
+            \\) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, ?6, ?7, NULL)
+        );
+        defer insert_inode.finalize();
+        try insert_inode.bindInt64(1, @intCast(@backingInt(types.Kind.symlink)));
+        try insert_inode.bindInt64(2, @intCast(0o777));
+        try insert_inode.bindInt64(3, @intCast(uid));
+        try insert_inode.bindInt64(4, @intCast(gid));
+        try insert_inode.bindInt64(5, @intCast(target.len));
+        try insert_inode.bindInt64(6, now_ns);
+        try insert_inode.bindBlob(7, target);
+        if (try insert_inode.step()) return error.Sqlite;
+    }
+    const rowid = idx.db.lastInsertRowid();
+    if (rowid <= 0) return error.Sqlite;
+    inode_id = @intCast(rowid);
+
+    {
+        var insert_dirent = try idx.db.prepare(
+            "INSERT INTO dirents (parent_id, name, child_id) VALUES (?1, ?2, ?3)",
+        );
+        defer insert_dirent.finalize();
+        try insert_dirent.bindInt64(1, try toSqlId(parent_id));
+        try insert_dirent.bindBlob(2, name);
+        try insert_dirent.bindInt64(3, try toSqlId(inode_id));
+        if (try insert_dirent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.Sqlite;
+    }
+
+    {
+        var update_parent = try idx.db.prepare(
+            "UPDATE inodes SET mtime_ns = ?2, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_parent.finalize();
+        try update_parent.bindInt64(1, try toSqlId(parent_id));
+        try update_parent.bindInt64(2, now_ns);
+        if (try update_parent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    const created = try getInode(idx, inode_id);
+    try idx.db.commit();
+    return created;
+}
+
+pub fn readlink(
+    idx: *Index,
+    allocator: std.mem.Allocator,
+    inode_id: u64,
+) ![]u8 {
+    var stmt = try idx.db.prepare(
+        "SELECT kind, symlink_target FROM inodes WHERE id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    if (!try stmt.step()) return error.NotFound;
+
+    const kind = try kindFromSql(stmt.columnInt64(0));
+    if (kind != .symlink) return error.NotSymlink;
+    if (stmt.columnIsNull(1)) return error.InvalidState;
+    return try allocator.dupe(u8, stmt.columnBlob(1));
+}
+
+/// Removes a non-directory entry from `parent_id`. Returns the id of the
+/// version whose state became dead when the last link was removed; the caller
+/// removes its staging blob after the transaction commits.
+pub fn unlink(
+    idx: *Index,
+    parent_id: u64,
+    name: []const u8,
+    now_ns: i64,
+) !?u64 {
+    try validateName(name, false);
+
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    const parent = try getInode(idx, parent_id);
+    if (parent.kind != .dir) return error.NotDir;
+
+    const child_id: u64 = blk: {
+        var stmt = try idx.db.prepare(
+            "SELECT child_id FROM dirents WHERE parent_id = ?1 AND name = ?2",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, try toSqlId(parent_id));
+        try stmt.bindBlob(2, name);
+        if (!try stmt.step()) return error.NotFound;
+        break :blk @intCast(stmt.columnInt64(0));
+    };
+
+    const child = try getInode(idx, child_id);
+    if (child.kind == .dir) return error.IsDir;
+
+    {
+        var delete_dirent = try idx.db.prepare(
+            "DELETE FROM dirents WHERE parent_id = ?1 AND name = ?2",
+        );
+        defer delete_dirent.finalize();
+        try delete_dirent.bindInt64(1, try toSqlId(parent_id));
+        try delete_dirent.bindBlob(2, name);
+        if (try delete_dirent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    var dead_version_id: ?u64 = null;
+    if (child.nlink <= 1) {
+        if (child.current_version_id) |version_id| {
+            var mark_dead = try idx.db.prepare(
+                "UPDATE versions SET state = ?2 WHERE id = ?1",
+            );
+            defer mark_dead.finalize();
+            try mark_dead.bindInt64(1, try toSqlId(version_id));
+            try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
+            if (try mark_dead.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.InvalidState;
+            dead_version_id = version_id;
+        }
+        {
+            var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
+            defer delete_inode.finalize();
+            try delete_inode.bindInt64(1, try toSqlId(child_id));
+            if (try delete_inode.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.NotFound;
+        }
+    } else {
+        var update_child = try idx.db.prepare(
+            "UPDATE inodes SET nlink = nlink - 1, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_child.finalize();
+        try update_child.bindInt64(1, try toSqlId(child_id));
+        try update_child.bindInt64(2, now_ns);
+        if (try update_child.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    {
+        var update_parent = try idx.db.prepare(
+            "UPDATE inodes SET mtime_ns = ?2, ctime_ns = ?2 WHERE id = ?1",
+        );
+        defer update_parent.finalize();
+        try update_parent.bindInt64(1, try toSqlId(parent_id));
+        try update_parent.bindInt64(2, now_ns);
+        if (try update_parent.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    try idx.db.commit();
+    return dead_version_id;
+}
