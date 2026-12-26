@@ -102,6 +102,7 @@ pub const Core = struct {
         if (options.tape_backend) |backend| {
             var engine = TapeEngine.init(io, gpa, backend, options.tape_policy);
             _ = try tape_jobs.recoverInterrupted(&index, options.now_ns);
+            _ = try engine.recoverReclaiming(&index, options.now_ns);
             try engine.scanInventory(&index, options.now_ns);
             tape = engine;
         }
@@ -389,11 +390,11 @@ pub const Core = struct {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
         const version = try namespace.getVersionInfo(&self.index, target.version_id);
         if (version.state == .archived and version.staged_copy) {
-            try self.staging.remove(target.version_id);
             try self.index.db.begin();
             errdefer self.index.db.rollback();
             try namespace.setStagedCopy(&self.index, target.version_id, false);
             try self.index.db.commit();
+            try self.staging.remove(target.version_id);
         }
     }
 
@@ -1865,6 +1866,63 @@ test "core: Phase 1B lifecycle write, seal, recall, edit, delete, reclaim across
         try std.testing.expectEqual(@as(u64, 0), try core.stagingUsageBytes());
         try std.testing.expectEqual(@as(u64, 0), try core.staging.size(a_v2));
         try std.testing.expect(!(try namespace.getVersionInfo(&core.index, a_v2)).staged_copy);
+    }
+}
+
+test "core: reopen recovers tapes left in reclaiming state to needs_reclaim" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+
+    const slots = [_]?[]const u8{"T1"};
+    const capacity: u64 = 100_000;
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = capacity,
+        });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emu.backend(),
+        });
+        defer core.close();
+
+        try core.initializeTape("T1", 1_000);
+        try core.index.db.exec("UPDATE tapes SET state = 6 WHERE barcode = 'T1'");
+    }
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{
+            .slots = &slots,
+            .tape_capacity_bytes = capacity,
+        });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000,
+            .tape_backend = emu.backend(),
+        });
+        defer core.close();
+
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(@as(usize, 1), infos.len);
+        try std.testing.expectEqual(tape_types.TapeState.needs_reclaim, infos[0].state);
+        try std.testing.expectEqual(@as(?u32, 1), infos[0].slot);
+        try std.testing.expectEqual(@as(i64, 2_000), infos[0].updated_ns);
     }
 }
 
