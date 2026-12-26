@@ -385,14 +385,182 @@ pub const TapeEngine = struct {
         return try list.toOwnedSlice(allocator);
     }
 
+    pub fn recallVersion(
+        self: *TapeEngine,
+        idx: *Index,
+        staging: *Staging,
+        version_id: u64,
+        now_ns: i64,
+    ) !void {
+        _ = now_ns;
+        const info = try namespace.getVersionInfo(idx, version_id);
+        switch (info.state) {
+            .staged => return,
+            .dead => return error.InvalidState,
+            .archived => {
+                if (info.staged_copy) return;
+            },
+        }
+
+        errdefer staging.remove(version_id) catch {};
+
+        {
+            var select = try idx.db.prepare(
+                \\SELECT e.logical_offset, e.length, e.chunk_offset,
+                \\       c.tape_offset, c.seq, c.payload_len, c.checksum,
+                \\       t.state, t.slot, t.barcode
+                \\FROM extents e
+                \\JOIN chunks c ON c.id = e.chunk_id
+                \\JOIN tapes t ON t.id = c.tape_id
+                \\WHERE e.version_id = ?1
+                \\ORDER BY e.logical_offset ASC, e.id ASC
+            );
+            defer select.finalize();
+            try select.bindInt64(1, @intCast(version_id));
+
+            while (try select.step()) {
+                const logical_offset: u64 = @intCast(select.columnInt64(0));
+                const length: u64 = @intCast(select.columnInt64(1));
+                const chunk_offset: u64 = @intCast(select.columnInt64(2));
+                const tape_offset: u64 = @intCast(select.columnInt64(3));
+                const chunk_seq: u64 = @intCast(select.columnInt64(4));
+                const payload_len: u64 = @intCast(select.columnInt64(5));
+                const checksum_blob = select.columnBlob(6);
+                var checksum: [format.CHECKSUM_BYTES]u8 = undefined;
+                if (checksum_blob.len != checksum.len) return error.ChecksumMismatch;
+                @memcpy(&checksum, checksum_blob);
+                const tape_state = try stateFromInt(select.columnInt64(7));
+                if (tape_state == .missing or select.columnIsNull(8)) return error.TapeMissing;
+                const slot: u32 = @intCast(select.columnInt64(8));
+                switch (tape_state) {
+                    .foreign, .unformatted, .bad, .blank => return error.TapeUnavailable,
+                    .active, .full, .needs_reclaim, .reclaiming => {},
+                    .missing => unreachable,
+                }
+                const barcode = select.columnText(9);
+
+                try self.ensureLoadedTape(slot, barcode);
+
+                const record = try self.backend.readRecordAt(self.gpa, tape_offset);
+                defer self.gpa.free(record);
+                const decoded = try format.decodeChunkRecord(record);
+                if (decoded.seq != chunk_seq) return error.InvalidRecord;
+                if (decoded.payload.len != payload_len) return error.InvalidRecord;
+                if (!std.mem.eql(u8, &format.payloadHash(decoded.payload), &checksum)) {
+                    return error.ChecksumMismatch;
+                }
+                if (chunk_offset > decoded.payload.len or length > decoded.payload.len - chunk_offset) {
+                    return error.InvalidRecord;
+                }
+                const slice = decoded.payload[@intCast(chunk_offset)..][0..@intCast(length)];
+                try staging.writeAt(version_id, logical_offset, slice);
+            }
+        }
+
+        try idx.db.begin();
+        errdefer idx.db.rollback();
+        {
+            var update = try idx.db.prepare(
+                "UPDATE versions SET staged_copy = 1 WHERE id = ?1 AND state = 2",
+            );
+            defer update.finalize();
+            try update.bindInt64(1, @intCast(version_id));
+            if (try update.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.InvalidState;
+        }
+        try idx.db.commit();
+    }
+
+    pub fn promoteArchivedForEdit(
+        self: *TapeEngine,
+        idx: *Index,
+        staging: *Staging,
+        inode_id: u64,
+        now_ns: i64,
+    ) !u64 {
+        const target = try namespace.requireFileTarget(idx, inode_id);
+        const old_version_id = target.version_id;
+        const info = try namespace.getVersionInfo(idx, old_version_id);
+        switch (info.state) {
+            .staged => return old_version_id,
+            .dead => return error.InvalidState,
+            .archived => {
+                if (!info.staged_copy) {
+                    try self.recallVersion(idx, staging, old_version_id, now_ns);
+                }
+            },
+        }
+
+        try idx.db.begin();
+        errdefer idx.db.rollback();
+
+        var new_version_id: u64 = undefined;
+        {
+            var insert = try idx.db.prepare(
+                \\INSERT INTO versions (inode_id, state, size, created_ns, staged_copy)
+                \\VALUES (?1, 1, ?2, ?3, 1)
+            );
+            defer insert.finalize();
+            try insert.bindInt64(1, @intCast(inode_id));
+            try insert.bindInt64(2, @intCast(info.size));
+            try insert.bindInt64(3, now_ns);
+            if (try insert.step()) return error.Sqlite;
+            const rowid = idx.db.lastInsertRowid();
+            if (rowid <= 0) return error.Sqlite;
+            new_version_id = @intCast(rowid);
+        }
+        {
+            var update_old = try idx.db.prepare(
+                "UPDATE versions SET staged_copy = 0 WHERE id = ?1 AND state = 2",
+            );
+            defer update_old.finalize();
+            try update_old.bindInt64(1, @intCast(old_version_id));
+            if (try update_old.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.InvalidState;
+        }
+        {
+            var update_inode = try idx.db.prepare(
+                "UPDATE inodes SET current_version_id = ?2 WHERE id = ?1",
+            );
+            defer update_inode.finalize();
+            try update_inode.bindInt64(1, @intCast(inode_id));
+            try update_inode.bindInt64(2, @intCast(new_version_id));
+            if (try update_inode.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.NotFound;
+        }
+
+        errdefer staging.moveBlob(new_version_id, old_version_id) catch {};
+        try staging.moveBlob(old_version_id, new_version_id);
+        try idx.db.commit();
+        return new_version_id;
+    }
+
     fn ensureLoaded(self: *TapeEngine, slot: u32) !void {
+        return self.ensureLoadedTape(slot, null);
+    }
+
+    fn ensureLoadedTape(self: *TapeEngine, slot: u32, expected_barcode: ?[]const u8) !void {
         var inv = try self.backend.inventory(self.gpa);
         defer inv.deinit(self.gpa);
+        var present = false;
+        for (inv.slots) |slot_status| {
+            if (slot_status.slot != slot or !slot_status.present) continue;
+            if (expected_barcode) |expected| {
+                const actual = slot_status.barcode orelse continue;
+                if (!std.mem.eql(u8, actual, expected)) continue;
+            }
+            present = true;
+            break;
+        }
+        if (!present) return error.TapeMissing;
         if (inv.loaded_slot) |loaded| {
             if (loaded == slot) return;
             try self.backend.unload();
         }
-        try self.backend.load(slot);
+        self.backend.load(slot) catch |err| switch (err) {
+            error.SlotEmpty, error.InvalidSlot => return error.TapeMissing,
+            else => return err,
+        };
     }
 
     fn unloadIfLoaded(self: *TapeEngine) !void {
@@ -1568,4 +1736,264 @@ test "engine: reinitializing a tape clears old chunks and extents" {
     try std.testing.expectEqual(@as(u64, 1), after[0].next_seq);
     try std.testing.expectEqual(@as(i64, 3_000), after[0].created_ns);
     try std.testing.expectEqual(@as(i64, 3_000), after[0].updated_ns);
+}
+
+test "recall: restores archived bytes, sets staged_copy, and is idempotent" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "hello", "hello", 2_000);
+    const vid = file.current_version_id.?;
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    {
+        const sealed = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.archived, sealed.state);
+        try std.testing.expect(!sealed.staged_copy);
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    }
+
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000);
+
+    {
+        const recalled = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.archived, recalled.state);
+        try std.testing.expect(recalled.staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try env.core.staging.readAt(vid, 0, buf[0..5]));
+        try std.testing.expectEqualStrings("hello", buf[0..5]);
+    }
+
+    // Idempotent second recall leaves the staged copy and metadata unchanged.
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_000);
+    const again = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expectEqual(global_types.VersionState.archived, again.state);
+    try std.testing.expect(again.staged_copy);
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+    {
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try env.core.staging.readAt(vid, 0, buf[0..5]));
+        try std.testing.expectEqualStrings("hello", buf[0..5]);
+    }
+}
+
+test "recall: corrupt record fails with ChecksumMismatch and leaves no staged copy" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "hello", "hello", 2_000);
+    const vid = file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+
+    var tape_offset: u64 = 0;
+    var chunk_offset: u64 = 0;
+    {
+        var stmt = try env.core.index.db.prepare(
+            \\SELECT c.tape_offset, e.chunk_offset
+            \\FROM chunks c JOIN extents e ON e.chunk_id = c.id
+            \\WHERE e.version_id = ?1
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(vid));
+        try std.testing.expectEqual(true, try stmt.step());
+        tape_offset = @intCast(stmt.columnInt64(0));
+        chunk_offset = @intCast(stmt.columnInt64(1));
+    }
+
+    // Emulator record: 4-byte length prefix, then 24-byte chunk header, then payload.
+    const flip_at = tape_offset + 4 + 24 + chunk_offset;
+    {
+        var tape_file = try env.emu.dir.openFile(std.testing.io, "slot-1.tape", .{ .mode = .read_write });
+        defer tape_file.close(std.testing.io);
+        var byte: [1]u8 = undefined;
+        const got = try tape_file.readPositionalAll(std.testing.io, &byte, flip_at);
+        try std.testing.expectEqual(@as(usize, 1), got);
+        byte[0] ^= 0xff;
+        try tape_file.writePositionalAll(std.testing.io, &byte, flip_at);
+    }
+
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000),
+    );
+
+    const info = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expectEqual(global_types.VersionState.archived, info.state);
+    try std.testing.expect(!info.staged_copy);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+}
+
+test "recall: missing tape fails TapeMissing without staging; restored state recalls" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "hello", "hello", 2_000);
+    const vid = file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+
+    try env.core.index.db.exec("UPDATE tapes SET state = 7, slot = NULL WHERE id = 1");
+    try std.testing.expectError(
+        error.TapeMissing,
+        env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expect(!info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    }
+
+    try env.core.index.db.exec("UPDATE tapes SET state = 4, slot = 1 WHERE id = 1");
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_000);
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.archived, info.state);
+        try std.testing.expect(info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try env.core.staging.readAt(vid, 0, buf[0..5]));
+        try std.testing.expectEqualStrings("hello", buf[0..5]);
+    }
+}
+
+test "recall: spans tapes when extents live on multiple tapes" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 4,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 198);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "big", "abcdefghij", 2_000);
+    const vid = file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_000);
+
+    const info = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expectEqual(global_types.VersionState.archived, info.state);
+    try std.testing.expect(info.staged_copy);
+    try std.testing.expectEqual(@as(u64, 10), try env.core.staging.size(vid));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 10), try env.core.staging.readAt(vid, 0, buf[0..10]));
+    try std.testing.expectEqualStrings("abcdefghij", buf[0..10]);
+}
+
+test "promoteArchivedForEdit: creates new staged version, moves blob, keeps old archived live" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "hello", "hello", 2_000);
+    const v1 = file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+
+    const v2 = try env.engine.promoteArchivedForEdit(&env.core.index, &env.core.staging, file.id, 3_000);
+    try std.testing.expect(v2 != v1);
+    try std.testing.expectEqual(v2, (try env.core.getattr(file.id)).current_version_id.?);
+
+    {
+        const old_info = try namespace.getVersionInfo(&env.core.index, v1);
+        try std.testing.expectEqual(global_types.VersionState.archived, old_info.state);
+        try std.testing.expect(!old_info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), old_info.size);
+    }
+    {
+        const new_info = try namespace.getVersionInfo(&env.core.index, v2);
+        try std.testing.expectEqual(global_types.VersionState.staged, new_info.state);
+        try std.testing.expect(new_info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), new_info.size);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(v1));
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(v2));
+    {
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try env.core.staging.readAt(v2, 0, buf[0..5]));
+        try std.testing.expectEqualStrings("hello", buf[0..5]);
+    }
+    {
+        var extent_stmt = try env.core.index.db.prepare(
+            "SELECT COUNT(*) FROM extents WHERE version_id = ?1",
+        );
+        defer extent_stmt.finalize();
+        try extent_stmt.bindInt64(1, @intCast(v1));
+        try std.testing.expectEqual(true, try extent_stmt.step());
+        try std.testing.expectEqual(@as(i64, 1), extent_stmt.columnInt64(0));
+    }
+
+    // Promoting an already staged current version is a no-op returning it unchanged.
+    try std.testing.expectEqual(
+        v2,
+        try env.engine.promoteArchivedForEdit(&env.core.index, &env.core.staging, file.id, 4_000),
+    );
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(v2));
+    try std.testing.expect(!(try namespace.getVersionInfo(&env.core.index, v1)).staged_copy);
 }
