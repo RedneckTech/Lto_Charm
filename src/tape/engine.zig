@@ -160,21 +160,42 @@ pub const TapeEngine = struct {
         defer self.gpa.free(encoded);
         _ = try self.backend.writeRecord(encoded);
 
-        var update = try idx.db.prepare(
-            \\UPDATE tapes
-            \\SET tape_uuid = ?2, state = 2, capacity_bytes = ?3, slot = ?4,
-            \\    next_seq = 1, state_before_missing = NULL,
-            \\    created_ns = ?5, updated_ns = ?5
-            \\WHERE id = ?1
-        );
-        defer update.finalize();
-        try update.bindInt64(1, @intCast(tape_id));
-        try update.bindBlob(2, &tape_uuid);
-        try update.bindInt64(3, @intCast(capacity));
-        try update.bindInt64(4, @intCast(slot));
-        try update.bindInt64(5, now_ns);
-        if (try update.step()) return error.Sqlite;
-        if (idx.db.changes() != 1) return error.TapeNotFound;
+        try idx.db.begin();
+        errdefer idx.db.rollback();
+
+        {
+            var delete_extents = try idx.db.prepare(
+                "DELETE FROM extents WHERE chunk_id IN (SELECT id FROM chunks WHERE tape_id = ?1)",
+            );
+            defer delete_extents.finalize();
+            try delete_extents.bindInt64(1, @intCast(tape_id));
+            if (try delete_extents.step()) return error.Sqlite;
+        }
+        {
+            var delete_chunks = try idx.db.prepare("DELETE FROM chunks WHERE tape_id = ?1");
+            defer delete_chunks.finalize();
+            try delete_chunks.bindInt64(1, @intCast(tape_id));
+            if (try delete_chunks.step()) return error.Sqlite;
+        }
+        {
+            var update = try idx.db.prepare(
+                \\UPDATE tapes
+                \\SET tape_uuid = ?2, state = 2, capacity_bytes = ?3, slot = ?4,
+                \\    next_seq = 1, state_before_missing = NULL,
+                \\    created_ns = ?5, updated_ns = ?5
+                \\WHERE id = ?1
+            );
+            defer update.finalize();
+            try update.bindInt64(1, @intCast(tape_id));
+            try update.bindBlob(2, &tape_uuid);
+            try update.bindInt64(3, @intCast(capacity));
+            try update.bindInt64(4, @intCast(slot));
+            try update.bindInt64(5, now_ns);
+            if (try update.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.TapeNotFound;
+        }
+
+        try idx.db.commit();
     }
 
     pub fn tapeIdByBarcode(self: *TapeEngine, idx: *Index, barcode: []const u8) !?u64 {
@@ -617,4 +638,64 @@ test "engine: listTapes derives usage, validates uuid blob length, maps states" 
         try std.testing.expectEqual(types.TapeState.missing, infos[0].state);
         try std.testing.expectEqual(@as(?types.TapeState, .active), infos[0].state_before_missing);
     }
+}
+
+test "engine: reinitializing a tape clears old chunks and extents" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var session = try TestSession.init(&paths, &slots, 1_000);
+    defer session.deinit();
+
+    try session.engine.scanInventory(&session.idx, 1_000);
+    try session.engine.initializeTape(&session.idx, "T1", 2_000);
+
+    const before = try session.engine.listTapes(&session.idx, alloc);
+    defer types.freeTapeInfos(alloc, before);
+    const old_uuid = before[0].tape_uuid orelse return error.TestExpectedUuid;
+
+    try session.idx.db.exec(
+        \\UPDATE tapes SET state = 3 WHERE id = 1;
+        \\INSERT INTO versions (id, inode_id, state, size, created_ns, staged_copy)
+        \\VALUES (20, NULL, 3, 1, 2000, 0);
+        \\INSERT INTO chunks (id, tape_id, seq, tape_offset, payload_len, checksum, created_ns)
+        \\VALUES (1, 1, 1, 0, 64, X'00', 2000);
+        \\INSERT INTO extents (version_id, logical_offset, length, chunk_id, chunk_offset)
+        \\VALUES (20, 0, 64, 1, 0);
+    );
+
+    try session.engine.initializeTape(&session.idx, "T1", 3_000);
+
+    var chunk_count = try session.idx.db.prepare("SELECT COUNT(*) FROM chunks WHERE tape_id = 1");
+    defer chunk_count.finalize();
+    try std.testing.expectEqual(true, try chunk_count.step());
+    try std.testing.expectEqual(@as(i64, 0), chunk_count.columnInt64(0));
+
+    var extent_count = try session.idx.db.prepare(
+        "SELECT COUNT(*) FROM extents WHERE chunk_id IN (SELECT id FROM chunks WHERE tape_id = 1)",
+    );
+    defer extent_count.finalize();
+    try std.testing.expectEqual(true, try extent_count.step());
+    try std.testing.expectEqual(@as(i64, 0), extent_count.columnInt64(0));
+
+    var total_extents = try session.idx.db.prepare("SELECT COUNT(*) FROM extents");
+    defer total_extents.finalize();
+    try std.testing.expectEqual(true, try total_extents.step());
+    try std.testing.expectEqual(@as(i64, 0), total_extents.columnInt64(0));
+
+    const after = try session.engine.listTapes(&session.idx, alloc);
+    defer types.freeTapeInfos(alloc, after);
+    try std.testing.expectEqual(@as(usize, 1), after.len);
+    try std.testing.expectEqual(types.TapeState.blank, after[0].state);
+    try std.testing.expectEqual(@as(?u32, 1), after[0].slot);
+    const new_uuid = after[0].tape_uuid orelse return error.TestExpectedUuid;
+    try std.testing.expect(!std.mem.eql(u8, &old_uuid, &new_uuid));
+    try std.testing.expectEqual(@as(u64, 0), after[0].used_bytes);
+    try std.testing.expectEqual(@as(u64, 0), after[0].live_bytes);
+    try std.testing.expectEqual(@as(u64, 0), after[0].dead_bytes);
+    try std.testing.expectEqual(@as(u64, 1), after[0].next_seq);
+    try std.testing.expectEqual(@as(i64, 3_000), after[0].created_ns);
+    try std.testing.expectEqual(@as(i64, 3_000), after[0].updated_ns);
 }
