@@ -31,22 +31,37 @@ pub const Staging = struct {
     pub fn writeAt(self: *Staging, version_id: u64, offset: u64, bytes: []const u8) !void {
         var name_buf: [32]u8 = undefined;
         const name = try blobName(version_id, &name_buf);
-        var file = try self.dir.createFile(self.io, name, .{ .truncate = false, .read = true });
+        var created = true;
+        var file = self.dir.createFile(self.io, name, .{
+            .truncate = false,
+            .read = true,
+            .exclusive = true,
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => blk: {
+                created = false;
+                break :blk try self.dir.createFile(self.io, name, .{ .truncate = false, .read = true });
+            },
+            else => return err,
+        };
         defer file.close(self.io);
+        if (created) try self.syncDir();
         try file.writePositionalAll(self.io, bytes, offset);
     }
 
     pub fn truncate(self: *Staging, version_id: u64, new_size: u64) !void {
         var name_buf: [32]u8 = undefined;
         const name = try blobName(version_id, &name_buf);
+        var created = false;
         var file = self.dir.openFile(self.io, name, .{ .mode = .read_write }) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (new_size == 0) return;
+                created = true;
                 break :blk try self.dir.createFile(self.io, name, .{ .truncate = false, .read = true });
             },
             else => return err,
         };
         defer file.close(self.io);
+        if (created) try self.syncDir();
         try file.setLength(self.io, new_size);
     }
 
@@ -78,6 +93,19 @@ pub const Staging = struct {
         };
         defer file.close(self.io);
         try file.sync(self.io);
+        try self.syncDir();
+    }
+
+    /// Flushes the staging directory entry table so newly created blobs survive
+    /// a crash. `File.sync` on the blob alone only guarantees its contents and
+    /// inode metadata, not its name in the parent directory.
+    fn syncDir(self: *Staging) !void {
+        const dir_file = try self.dir.openFile(self.io, ".", .{
+            .allow_directory = true,
+            .mode = .read_only,
+        });
+        defer dir_file.close(self.io);
+        try dir_file.sync(self.io);
     }
 };
 
@@ -168,4 +196,30 @@ test "staging: truncate grows sparse and shrinks, remove deletes blob" {
     // Truncating a missing blob to size 0 does not create it.
     try stage.truncate(3, 0);
     try std.testing.expectError(error.FileNotFound, stage.dir.statFile(std.testing.io, "3", .{}));
+}
+
+test "staging: sync flushes directory entry for newly created blobs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "stage");
+    defer alloc.free(root);
+
+    var stage = try Staging.init(std.testing.io, root);
+    defer stage.deinit();
+
+    // Syncing a missing blob stays a success.
+    try stage.sync(1);
+
+    // A blob created by writeAt can be fsynced immediately.
+    try stage.writeAt(2, 0, "fresh");
+    try stage.sync(2);
+
+    // A blob created by truncate can be fsynced immediately.
+    try stage.truncate(3, 4);
+    try stage.sync(3);
+
+    // The directory-sync helper succeeds on the staging directory.
+    try stage.syncDir();
+    try stage.syncDir();
 }
