@@ -803,6 +803,49 @@ test "rename: failed calls leave rows, links, metadata, and blobs unchanged" {
     try std.testing.expectEqual(@as(i64, @intCast(t.id)), version_row.columnInt64(1));
 }
 
+test "core: namespace and staged data survive close and reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(std.testing.allocator, &tmp, "index.db");
+    defer std.testing.allocator.free(index_path);
+    const staging_root = try test_support.tmpPath(std.testing.allocator, &tmp, "staging");
+    defer std.testing.allocator.free(staging_root);
+
+    var file_id: u64 = 0;
+    {
+        var core = try Core.open(std.testing.io, std.testing.allocator, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+        });
+        defer core.close();
+        const d = try core.mkdir(ROOT_ID, "docs", 0o755, 1000, 1000, 1_100);
+        const f = try core.createFile(d.id, "a.txt", 0o644, 1000, 1000, 1_200);
+        file_id = f.id;
+        _ = try core.writeFile(f.id, 0, "hello", 1_300);
+        _ = try core.writeFile(f.id, 8, "xy", 1_400);
+        const s = try core.symlink(d.id, "s", "a.txt", 1000, 1000, 1_500);
+        _ = s;
+    }
+    {
+        var core = try Core.open(std.testing.io, std.testing.allocator, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 9_999,
+        });
+        defer core.close();
+        try std.testing.expectEqual(@as(i64, 1_100), (try core.getattr(ROOT_ID)).mtime_ns); // mkdir updated it
+        const d_id = try core.lookup(ROOT_ID, "docs");
+        try std.testing.expectEqual(file_id, try core.lookup(d_id, "a.txt"));
+        const entries = try core.readdir(std.testing.allocator, d_id);
+        defer core.freeDirEntries(std.testing.allocator, entries);
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        var buf: [10]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 10), try core.readFile(file_id, 0, &buf, 10_000));
+        try std.testing.expectEqualSlices(u8, "hello\x00\x00\x00xy", buf[0..10]);
+    }
+}
+
 fn testRowCounts(core: *Core) ![3]i64 {
     var stmt = try core.index.db.prepare(
         "SELECT (SELECT COUNT(*) FROM inodes), (SELECT COUNT(*) FROM dirents), (SELECT COUNT(*) FROM versions)",

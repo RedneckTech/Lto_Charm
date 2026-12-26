@@ -42,7 +42,7 @@ Phase 3 broadens this to more hardware, multiple drives, and Windows/macOS clien
 
 - [x] Design spec approved: [docs/superpowers/specs/2026-12-25-lto-charm-design.md](docs/superpowers/specs/2026-12-25-lto-charm-design.md)
 - [x] Phase 1A implementation plan ready: [docs/superpowers/plans/2026-12-26-phase1a-core-foundation.md](docs/superpowers/plans/2026-12-26-phase1a-core-foundation.md)
-- [ ] Phase 1A: core foundation (SQLite index, namespace, staging)
+- [x] Phase 1A: core foundation (SQLite index, namespace, staging)
 - [ ] Phase 1B–1E: tape engine, FUSE, SCSI hardware, appliance/shares/UI/installer
 
 ## Development
@@ -56,7 +56,7 @@ Planned repository layout:
 | `src/` | Zig core: index, namespace, staging, tape, FUSE, CLI/daemon |
 | `vendor/sqlite/` | SQLite 3.46.1 amalgamation |
 | `docs/superpowers/` | Design spec and implementation plans |
-| `docs/format/` | On-disk index and tape format documentation |
+| `docs/format/` | On-disk documentation: [index schema v1](docs/format/index-v1.md), tape format (later) |
 | `web/` | Plain Python 3 dashboard (later phase) |
 
 Commands (available once the Phase 1A scaffold lands):
