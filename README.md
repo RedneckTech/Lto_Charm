@@ -1,5 +1,7 @@
 # lto_charm
 
+[![CI](https://github.com/RedneckTech/Lto_Charm/actions/workflows/ci.yml/badge.svg)](https://github.com/RedneckTech/Lto_Charm/actions/workflows/ci.yml)
+
 **A cheap, tape-backed POSIX NAS for a single Linux server.**
 
 `lto_charm` turns an LTO tape library into bulk storage you use like any other HDD-based NAS: mount it over NFS or Samba, then open, edit, create, rename, and delete files with normal tools and file managers.

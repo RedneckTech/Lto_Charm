@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # If mlugg/setup-zig@v2 does not offer 0.17.1, download the official
+      # Zig 0.17.1 x86_64 Linux tarball from ziglang.org/download and add its
+      # directory to GITHUB_PATH instead.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Format check
+        run: zig fmt --check build.zig src
+      - name: Test (Debug)
+        run: zig build test
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe
