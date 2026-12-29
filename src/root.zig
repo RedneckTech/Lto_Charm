@@ -36,4 +36,6 @@ test {
     _ = @import("scsi/cdb.zig");
     _ = @import("scsi/linux_sg.zig");
     _ = @import("scsi/profile.zig");
+    _ = @import("scsi/library.zig");
+    _ = @import("scsi/fake.zig");
 }
