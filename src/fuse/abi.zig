@@ -55,6 +55,7 @@ pub const BMAP: u32 = 37;
 pub const DESTROY: u32 = 38;
 pub const IOCTL: u32 = 39;
 pub const POLL: u32 = 40;
+pub const BATCH_FORGET: u32 = 42;
 pub const FALLOCATE: u32 = 43;
 pub const READDIRPLUS: u32 = 44;
 pub const RENAME2: u32 = 45;
@@ -489,6 +490,7 @@ test "fuse abi: key constants" {
     try std.testing.expectEqual(@as(u32, 38), abi.DESTROY);
     try std.testing.expectEqual(@as(u32, 39), abi.IOCTL);
     try std.testing.expectEqual(@as(u32, 40), abi.POLL);
+    try std.testing.expectEqual(@as(u32, 42), abi.BATCH_FORGET);
     try std.testing.expectEqual(@as(u32, 43), abi.FALLOCATE);
     try std.testing.expectEqual(@as(u32, 44), abi.READDIRPLUS);
     try std.testing.expectEqual(@as(u32, 45), abi.RENAME2);

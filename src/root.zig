@@ -27,4 +27,6 @@ test {
     _ = @import("fuse/abi.zig");
     _ = @import("fuse/errors.zig");
     _ = @import("fuse/mount.zig");
+    _ = @import("fuse/fs.zig");
+    _ = @import("fuse/server.zig");
 }
