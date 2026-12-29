@@ -43,4 +43,6 @@ test {
     _ = @import("scsi/discover.zig");
     _ = @import("appliance/config.zig");
     _ = @import("appliance/shares.zig");
+    _ = @import("appliance/json.zig");
+    _ = @import("appliance/status.zig");
 }
