@@ -26,4 +26,5 @@ test {
     _ = @import("tape/engine.zig");
     _ = @import("fuse/abi.zig");
     _ = @import("fuse/errors.zig");
+    _ = @import("fuse/mount.zig");
 }
