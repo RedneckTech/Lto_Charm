@@ -31,4 +31,7 @@ test {
     _ = @import("fuse/locks.zig");
     _ = @import("fuse/server.zig");
     _ = @import("fuse/integration_test.zig");
+    _ = @import("scsi/transport.zig");
+    _ = @import("scsi/sense.zig");
+    _ = @import("scsi/cdb.zig");
 }
