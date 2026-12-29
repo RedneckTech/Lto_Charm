@@ -50,4 +50,5 @@ test {
     _ = @import("appliance/control.zig");
     _ = @import("appliance/daemon.zig");
     _ = @import("appliance/cli.zig");
+    _ = @import("appliance/acceptance_test.zig");
 }
