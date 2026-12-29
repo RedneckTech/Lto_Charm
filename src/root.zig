@@ -49,4 +49,5 @@ test {
     _ = @import("appliance/api.zig");
     _ = @import("appliance/control.zig");
     _ = @import("appliance/daemon.zig");
+    _ = @import("appliance/cli.zig");
 }

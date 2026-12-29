@@ -57,4 +57,17 @@ pub fn build(b: *std.Build) void {
         .root_module = daemon_mod,
     });
     b.installArtifact(daemon_exe);
+
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/ltocharm.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureSqlite(b, cli_mod, target, optimize);
+    const cli_exe = b.addExecutable(.{
+        .name = "ltocharm",
+        .root_module = cli_mod,
+    });
+    b.installArtifact(cli_exe);
 }
