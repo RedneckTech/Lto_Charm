@@ -1451,6 +1451,41 @@ fn setupSymlink(
     return readStruct(abi.EntryOut, replyBody(&reply)).nodeid;
 }
 
+test "fuse export: lookup dot and dotdot return directory entries" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const docs_id = try setupMkdir(&fs, allocator, abi.ROOT_ID, "docs", 0o755);
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 601, abi.ROOT_ID), null, &[_][]const u8{"."});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 601);
+        try std.testing.expectEqual(abi.ROOT_ID, out.nodeid);
+        try std.testing.expectEqual(abi.S_IFDIR, out.attr.mode & abi.S_IFMT);
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 602, docs_id), null, &[_][]const u8{".."});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 602);
+        try std.testing.expectEqual(abi.ROOT_ID, out.nodeid);
+        try std.testing.expectEqual(abi.S_IFDIR, out.attr.mode & abi.S_IFMT);
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 603, abi.ROOT_ID), null, &[_][]const u8{".."});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 603);
+        try std.testing.expectEqual(abi.ROOT_ID, out.nodeid);
+        try std.testing.expectEqual(abi.S_IFDIR, out.attr.mode & abi.S_IFMT);
+    }
+}
+
 test "fuse namespace: mkdir, lookup, readdir cookies, rmdir" {
     const allocator = std.testing.allocator;
     var env = try test_support.TestEnv.init(1000);

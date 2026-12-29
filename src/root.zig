@@ -42,4 +42,5 @@ test {
     _ = @import("scsi/backend.zig");
     _ = @import("scsi/discover.zig");
     _ = @import("appliance/config.zig");
+    _ = @import("appliance/shares.zig");
 }

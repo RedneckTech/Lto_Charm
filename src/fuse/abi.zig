@@ -66,9 +66,10 @@ pub const TMPFILE: u32 = 51;
 pub const STATX: u32 = 52;
 
 // INIT request/reply flags.
+pub const FUSE_EXPORT_SUPPORT: u32 = 1 << 4;
 pub const FUSE_POSIX_LOCKS: u32 = 1 << 1;
 pub const FUSE_FLOCK_LOCKS: u32 = 1 << 10;
-pub const INIT_FLAGS: u32 = FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS;
+pub const INIT_FLAGS: u32 = FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS | FUSE_EXPORT_SUPPORT;
 
 // Release flags.
 pub const FUSE_RELEASE_FLUSH: u32 = 1 << 0;
@@ -403,6 +404,11 @@ pub const DirentHeader = extern struct {
     type: u32,
 };
 
+test "fuse abi: export support flag included in INIT_FLAGS" {
+    try std.testing.expectEqual(@as(u32, 16), abi.FUSE_EXPORT_SUPPORT);
+    try std.testing.expectEqual(@as(u32, 1042), abi.INIT_FLAGS);
+}
+
 test "fuse abi: struct sizes match Linux fuse.h (7.45)" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(abi.InHeader));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.OutHeader));
@@ -509,7 +515,7 @@ test "fuse abi: key constants" {
     try std.testing.expectEqual(@as(usize, 128 * 1024 + 80), abi.MAX_REQUEST);
     try std.testing.expectEqual(@as(usize, 8192), abi.MIN_READ_BUFFER);
 
-    try std.testing.expectEqual(@as(u32, (1 << 1) | (1 << 10)), abi.INIT_FLAGS);
+    try std.testing.expectEqual(@as(u32, (1 << 1) | (1 << 4) | (1 << 10)), abi.INIT_FLAGS);
     try std.testing.expectEqual(@as(u32, 1 << 1), abi.FUSE_RELEASE_FLOCK_UNLOCK);
     try std.testing.expectEqual(@as(u32, 1 << 0), abi.FUSE_LK_FLOCK);
 
