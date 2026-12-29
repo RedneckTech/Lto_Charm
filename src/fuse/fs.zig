@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const errors = @import("errors.zig");
 const types = @import("../types.zig");
+const namespace = @import("../namespace.zig");
 const Core = @import("../core.zig").Core;
 const test_support = @import("../test_support.zig");
 
@@ -84,6 +85,13 @@ pub const Fs = struct {
             abi.RELEASEDIR => self.handleReleasedir(allocator, header),
             abi.FSYNCDIR => self.handleFsyncdir(allocator, header, body),
             abi.RENAME2 => self.handleRename2(allocator, header, body),
+            abi.OPEN => self.handleOpen(allocator, header, body),
+            abi.CREATE => self.handleCreate(allocator, header, body),
+            abi.READ => self.handleRead(allocator, header, body),
+            abi.WRITE => self.handleWrite(allocator, header, body),
+            abi.FLUSH => self.handleFlush(allocator, header, body),
+            abi.FSYNC => self.handleFsync(allocator, header, body),
+            abi.RELEASE => self.handleRelease(allocator, header, body),
             abi.FORGET, abi.BATCH_FORGET => .{},
             abi.DESTROY => self.handleDestroy(allocator, header),
             else => errorReply(allocator, header.unique, errors.ENOSYS),
@@ -432,6 +440,230 @@ pub const Fs = struct {
         const target = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
         defer allocator.free(target);
         return appendReply(allocator, header.unique, 0, target);
+    }
+
+    fn handleOpen(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.OpenIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const open_in = readStruct(abi.OpenIn, body[0..@sizeOf(abi.OpenIn)]);
+        const now = self.nowNs();
+
+        self.lockCore();
+        const result = self.openChecked(header.nodeid, open_in.flags, now);
+        self.unlockCore();
+
+        const handle_id = result catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        const out = abi.OpenOut{ .fh = handle_id, .open_flags = 0, .backing_id = 0 };
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn openChecked(self: *Fs, nodeid: u64, flags: u32, now_ns: i64) !u64 {
+        // O_TRUNC is applied before opening the handle so a failed truncate
+        // (for example EISDIR on a directory) leaves no open handle behind.
+        if (flags & abi.O_TRUNC != 0) {
+            try self.core.truncate(nodeid, 0, now_ns);
+        }
+        return self.core.openHandle(nodeid, flags);
+    }
+
+    fn handleCreate(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.CreateIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const create_in = readStruct(abi.CreateIn, body[0..@sizeOf(abi.CreateIn)]);
+        const name = parseName(body[@sizeOf(abi.CreateIn)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const perms: u16 = @as(u16, @intCast(create_in.mode & 0o7777)) &
+            ~@as(u16, @truncate(create_in.umask));
+        const now = self.nowNs();
+
+        self.lockCore();
+        const result = self.createWithHandle(header, name, perms, create_in, now);
+        self.unlockCore();
+
+        const created = result catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        var payload: [@sizeOf(abi.EntryOut) + @sizeOf(abi.OpenOut)]u8 = undefined;
+        const entry = entryOut(created.inode);
+        const open_out = abi.OpenOut{ .fh = created.handle, .open_flags = 0, .backing_id = 0 };
+        @memcpy(payload[0..@sizeOf(abi.EntryOut)], std.mem.asBytes(&entry));
+        @memcpy(payload[@sizeOf(abi.EntryOut)..], std.mem.asBytes(&open_out));
+        return appendReply(allocator, header.unique, 0, &payload);
+    }
+
+    const CreateResult = struct {
+        inode: types.Inode,
+        handle: u64,
+    };
+
+    fn createWithHandle(
+        self: *Fs,
+        header: abi.InHeader,
+        name: []const u8,
+        perms: u16,
+        create_in: abi.CreateIn,
+        now_ns: i64,
+    ) !CreateResult {
+        const created = self.core.createFile(
+            header.nodeid,
+            name,
+            perms,
+            header.uid,
+            header.gid,
+            now_ns,
+        ) catch |err| switch (err) {
+            error.AlreadyExists => {
+                if (create_in.flags & abi.O_EXCL != 0) return error.AlreadyExists;
+                const inode_id = try self.core.lookup(header.nodeid, name);
+                if (create_in.flags & abi.O_TRUNC != 0) {
+                    try self.core.truncate(inode_id, 0, now_ns);
+                }
+                const handle = try self.core.openHandle(inode_id, create_in.flags);
+                const inode = try self.core.getattr(inode_id);
+                return .{ .inode = inode, .handle = handle };
+            },
+            else => return err,
+        };
+        const handle = try self.core.openHandle(created.id, create_in.flags);
+        return .{ .inode = created, .handle = handle };
+    }
+
+    fn handleRead(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.ReadIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const read_in = readStruct(abi.ReadIn, body[0..@sizeOf(abi.ReadIn)]);
+
+        self.lockCore();
+        const handle_result = self.core.getHandle(read_in.fh);
+        self.unlockCore();
+        const handle = handle_result catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+
+        const requested: usize = @min(@as(usize, read_in.size), abi.MAX_READ);
+        if (requested == 0) {
+            return appendReply(allocator, header.unique, 0, &.{});
+        }
+        const buf = try allocator.alloc(u8, requested);
+        defer allocator.free(buf);
+
+        const now = self.nowNs();
+        self.lockCore();
+        const read_result = self.core.readFile(handle.inode_id, read_in.offset, buf, now);
+        self.unlockCore();
+        const n = read_result catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+
+        return appendReply(allocator, header.unique, 0, buf[0..n]);
+    }
+
+    fn handleWrite(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.WriteIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const write_in = readStruct(abi.WriteIn, body[0..@sizeOf(abi.WriteIn)]);
+        const size: usize = write_in.size;
+        if (size > body.len - @sizeOf(abi.WriteIn) or size > abi.MAX_WRITE) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const data = body[@sizeOf(abi.WriteIn)..][0..size];
+        const now = self.nowNs();
+
+        self.lockCore();
+        const result = self.writeThroughHandle(write_in, data, now);
+        self.unlockCore();
+
+        const n = result catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        const out = abi.WriteOut{ .size = @intCast(n), .padding = 0 };
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn writeThroughHandle(self: *Fs, write_in: abi.WriteIn, data: []const u8, now_ns: i64) !usize {
+        const handle = try self.core.getHandle(write_in.fh);
+        const offset: u64 = if (handle.flags & abi.O_APPEND != 0)
+            (try self.core.getattr(handle.inode_id)).size
+        else
+            write_in.offset;
+        return self.core.writeFile(handle.inode_id, offset, data, now_ns);
+    }
+
+    fn handleFlush(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.FlushIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const flush_in = readStruct(abi.FlushIn, body[0..@sizeOf(abi.FlushIn)]);
+
+        self.lockCore();
+        const result = self.core.getHandle(flush_in.fh);
+        self.unlockCore();
+
+        if (result) |_| {} else |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        // Task 9: release POSIX locks owned by flush_in.lock_owner.
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleFsync(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.FsyncIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const fsync_in = readStruct(abi.FsyncIn, body[0..@sizeOf(abi.FsyncIn)]);
+
+        self.lockCore();
+        const result = self.fsyncThroughHandle(fsync_in.fh);
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn fsyncThroughHandle(self: *Fs, fh: u64) !void {
+        const handle = try self.core.getHandle(fh);
+        return self.core.fsyncFile(handle.inode_id);
+    }
+
+    fn handleRelease(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.ReleaseIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const release_in = readStruct(abi.ReleaseIn, body[0..@sizeOf(abi.ReleaseIn)]);
+        const now = self.nowNs();
+
+        self.lockCore();
+        const result = self.releaseHandle(release_in, now);
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn releaseHandle(self: *Fs, release_in: abi.ReleaseIn, now_ns: i64) !void {
+        const handle = try self.core.getHandle(release_in.fh);
+        // Task 9: release flock state for handle.inode_id when
+        // release_in.release_flags & abi.FUSE_RELEASE_FLOCK_UNLOCK != 0.
+        _ = handle;
+        try self.core.closeHandle(release_in.fh, now_ns);
     }
 
     fn handleOpendir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
@@ -1748,5 +1980,856 @@ test "fuse attrs: ACCESS and STATFS; xattrs EOPNOTSUPP, unsupported ENOSYS" {
         var reply = try sendOp(&fs, allocator, makeHeader(opcode, unique, abi.ROOT_ID), null, &[_][]const u8{});
         defer reply.deinit(allocator);
         try expectReplyError(&reply, unique, errors.ENOSYS);
+    }
+}
+
+fn expectOpenOut(reply: *const Reply, unique: u64) !abi.OpenOut {
+    try std.testing.expectEqual(
+        @as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.OpenOut)),
+        reply.slice().len,
+    );
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+    return readStruct(abi.OpenOut, replyBody(reply));
+}
+
+const EntryOpenOut = struct {
+    entry: abi.EntryOut,
+    open: abi.OpenOut,
+};
+
+fn expectEntryOpenOut(reply: *const Reply, unique: u64) !EntryOpenOut {
+    try std.testing.expectEqual(
+        @as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.EntryOut) + @sizeOf(abi.OpenOut)),
+        reply.slice().len,
+    );
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+    const body = replyBody(reply);
+    return .{
+        .entry = readStruct(abi.EntryOut, body[0..@sizeOf(abi.EntryOut)]),
+        .open = readStruct(
+            abi.OpenOut,
+            body[@sizeOf(abi.EntryOut)..][0..@sizeOf(abi.OpenOut)],
+        ),
+    };
+}
+
+fn expectWriteOut(reply: *const Reply, unique: u64, size: u32) !void {
+    try std.testing.expectEqual(
+        @as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.WriteOut)),
+        reply.slice().len,
+    );
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+    const out = readStruct(abi.WriteOut, replyBody(reply));
+    try std.testing.expectEqual(size, out.size);
+    try std.testing.expectEqual(@as(u32, 0), out.padding);
+}
+
+fn sendOpen(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    flags: u32,
+) !Reply {
+    const open_in = abi.OpenIn{ .flags = flags, .open_flags = 0 };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.OPEN, unique, nodeid),
+        std.mem.asBytes(&open_in),
+        &[_][]const u8{},
+    );
+}
+
+fn sendCreate(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    parent: u64,
+    name: []const u8,
+    flags: u32,
+    mode: u32,
+    umask: u32,
+) !Reply {
+    const create_in = abi.CreateIn{
+        .flags = flags,
+        .mode = mode,
+        .umask = umask,
+        .open_flags = 0,
+    };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.CREATE, unique, parent),
+        std.mem.asBytes(&create_in),
+        &[_][]const u8{name},
+    );
+}
+
+fn sendRead(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+    offset: u64,
+    size: u32,
+) !Reply {
+    const read_in = abi.ReadIn{
+        .fh = fh,
+        .offset = offset,
+        .size = size,
+        .read_flags = 0,
+        .lock_owner = 0,
+        .flags = 0,
+        .padding = 0,
+    };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.READ, unique, nodeid),
+        std.mem.asBytes(&read_in),
+        &[_][]const u8{},
+    );
+}
+
+fn sendWriteRaw(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+    offset: u64,
+    declared_size: u32,
+    data: []const u8,
+) !Reply {
+    const write_in = abi.WriteIn{
+        .fh = fh,
+        .offset = offset,
+        .size = declared_size,
+        .write_flags = 0,
+        .lock_owner = 0,
+        .flags = 0,
+        .padding = 0,
+    };
+    const req = try allocator.alloc(
+        u8,
+        @sizeOf(abi.InHeader) + @sizeOf(abi.WriteIn) + data.len,
+    );
+    defer allocator.free(req);
+    var header = makeHeader(abi.WRITE, unique, nodeid);
+    header.len = @intCast(req.len);
+    @memcpy(req[0..@sizeOf(abi.InHeader)], std.mem.asBytes(&header));
+    @memcpy(
+        req[@sizeOf(abi.InHeader)..][0..@sizeOf(abi.WriteIn)],
+        std.mem.asBytes(&write_in),
+    );
+    @memcpy(req[@sizeOf(abi.InHeader) + @sizeOf(abi.WriteIn) ..], data);
+    return fs.handleRaw(allocator, req);
+}
+
+fn sendWrite(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+    offset: u64,
+    data: []const u8,
+) !Reply {
+    return sendWriteRaw(fs, allocator, unique, nodeid, fh, offset, @intCast(data.len), data);
+}
+
+fn sendFlush(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+) !Reply {
+    const flush_in = abi.FlushIn{ .fh = fh, .unused = 0, .padding = 0, .lock_owner = 0 };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.FLUSH, unique, nodeid),
+        std.mem.asBytes(&flush_in),
+        &[_][]const u8{},
+    );
+}
+
+fn sendFsync(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+) !Reply {
+    const fsync_in = abi.FsyncIn{ .fh = fh, .fsync_flags = 0, .padding = 0 };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.FSYNC, unique, nodeid),
+        std.mem.asBytes(&fsync_in),
+        &[_][]const u8{},
+    );
+}
+
+fn sendRelease(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    fh: u64,
+) !Reply {
+    const release_in = abi.ReleaseIn{ .fh = fh, .flags = 0, .release_flags = 0, .lock_owner = 0 };
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(abi.RELEASE, unique, nodeid),
+        std.mem.asBytes(&release_in),
+        &[_][]const u8{},
+    );
+}
+
+test "fuse file ops: OPEN flags, O_APPEND, O_TRUNC, READ/WRITE offsets" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const f = try env.core.createFile(abi.ROOT_ID, "f", 0o644, 1000, 1001, 1_000);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_000);
+
+    var fh: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 100, f.id, abi.O_WRONLY | abi.O_APPEND);
+        defer reply.deinit(allocator);
+        const out = try expectOpenOut(&reply, 100);
+        try std.testing.expectEqual(@as(u32, 0), out.open_flags);
+        try std.testing.expectEqual(@as(i32, 0), out.backing_id);
+        try std.testing.expect(out.fh != 0);
+        fh = out.fh;
+    }
+    {
+        var reply = try sendWrite(&fs, allocator, 101, f.id, fh, 0, " world");
+        defer reply.deinit(allocator);
+        try expectWriteOut(&reply, 101, 6);
+    }
+    {
+        var buf: [16]u8 = undefined;
+        const n = try env.core.readFile(f.id, 0, &buf, 1_100);
+        try std.testing.expectEqualStrings("hello world", buf[0..n]);
+    }
+    {
+        var reply = try sendWrite(&fs, allocator, 102, f.id, fh, 0, "!");
+        defer reply.deinit(allocator);
+        try expectWriteOut(&reply, 102, 1);
+    }
+    {
+        var buf: [16]u8 = undefined;
+        const n = try env.core.readFile(f.id, 0, &buf, 1_200);
+        try std.testing.expectEqualStrings("hello world!", buf[0..n]);
+    }
+
+    var fh_ro: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 103, f.id, 0);
+        defer reply.deinit(allocator);
+        fh_ro = (try expectOpenOut(&reply, 103)).fh;
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 104, f.id, fh_ro, 0, 5);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 104, 5);
+        try std.testing.expectEqualStrings("hello", replyBody(&reply));
+    }
+    {
+        // "hello world!" is 12 bytes, so the final '!' is at offset 11.
+        var reply = try sendRead(&fs, allocator, 105, f.id, fh_ro, 11, 5);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 105, 1);
+        try std.testing.expectEqualStrings("!", replyBody(&reply));
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 106, f.id, fh_ro, 99, 5);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 106, 0);
+    }
+    // Invalid handles map to ENOENT.
+    {
+        var reply = try sendRead(&fs, allocator, 107, f.id, 99999, 0, 5);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 107, errors.ENOENT);
+    }
+    {
+        var reply = try sendWrite(&fs, allocator, 108, f.id, 99999, 0, "x");
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 108, errors.ENOENT);
+    }
+    // OPEN with O_TRUNC empties the file.
+    {
+        var reply = try sendOpen(&fs, allocator, 109, f.id, abi.O_RDWR | abi.O_TRUNC);
+        defer reply.deinit(allocator);
+        _ = try expectOpenOut(&reply, 109);
+    }
+    {
+        const attr = try env.core.getattr(f.id);
+        try std.testing.expectEqual(@as(u64, 0), attr.size);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.GETATTR, 110, f.id), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        const out = try expectAttrOut(&reply, 110);
+        try std.testing.expectEqual(@as(u64, 0), out.attr.size);
+    }
+    // O_TRUNC on a directory fails with EISDIR.
+    {
+        var reply = try sendOpen(&fs, allocator, 111, abi.ROOT_ID, abi.O_TRUNC);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 111, errors.EISDIR);
+    }
+}
+
+test "fuse file ops: CREATE semantics and umask" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    var new_id: u64 = undefined;
+    var fh1: u64 = undefined;
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT,
+            .mode = 0o666,
+            .umask = 0o022,
+            .open_flags = 0,
+        };
+        var header = makeHeader(abi.CREATE, 200, abi.ROOT_ID);
+        header.uid = 1000;
+        header.gid = 1001;
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            header,
+            std.mem.asBytes(&create_in),
+            &[_][]const u8{"new"},
+        );
+        defer reply.deinit(allocator);
+        const out = try expectEntryOpenOut(&reply, 200);
+        try std.testing.expect(out.entry.nodeid != abi.ROOT_ID);
+        try std.testing.expectEqual(@as(u32, 0o100644), out.entry.attr.mode);
+        try std.testing.expectEqual(@as(u32, 1000), out.entry.attr.uid);
+        try std.testing.expectEqual(@as(u32, 1001), out.entry.attr.gid);
+        try std.testing.expectEqual(@as(u64, 0), out.entry.attr.size);
+        try std.testing.expectEqual(@as(u32, 0), out.open.open_flags);
+        try std.testing.expectEqual(@as(i32, 0), out.open.backing_id);
+        try std.testing.expect(out.open.fh != 0);
+        new_id = out.entry.nodeid;
+        fh1 = out.open.fh;
+    }
+    {
+        var reply = try sendWrite(&fs, allocator, 201, new_id, fh1, 0, "keep");
+        defer reply.deinit(allocator);
+        try expectWriteOut(&reply, 201, 4);
+    }
+    // CREATE existing without O_EXCL opens existing and preserves content/mode.
+    var fh2: u64 = undefined;
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT,
+            .mode = 0o600,
+            .umask = 0o077,
+            .open_flags = 0,
+        };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.CREATE, 202, abi.ROOT_ID),
+            std.mem.asBytes(&create_in),
+            &[_][]const u8{"new"},
+        );
+        defer reply.deinit(allocator);
+        const out = try expectEntryOpenOut(&reply, 202);
+        try std.testing.expectEqual(new_id, out.entry.nodeid);
+        try std.testing.expectEqual(@as(u32, 0o100644), out.entry.attr.mode);
+        try std.testing.expectEqual(@as(u64, 4), out.entry.attr.size);
+        try std.testing.expect(out.open.fh != fh1);
+        fh2 = out.open.fh;
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 203, new_id, fh2, 0, 8);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 203, 4);
+        try std.testing.expectEqualStrings("keep", replyBody(&reply));
+    }
+    // Existing with O_EXCL -> EEXIST.
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT | abi.O_EXCL,
+            .mode = 0o666,
+            .umask = 0,
+            .open_flags = 0,
+        };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.CREATE, 204, abi.ROOT_ID),
+            std.mem.asBytes(&create_in),
+            &[_][]const u8{"new"},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 204, errors.EEXIST);
+    }
+    // Missing parent -> ENOENT.
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT,
+            .mode = 0o666,
+            .umask = 0,
+            .open_flags = 0,
+        };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.CREATE, 205, 999),
+            std.mem.asBytes(&create_in),
+            &[_][]const u8{"child"},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 205, errors.ENOENT);
+    }
+    // CREATE existing with O_TRUNC empties it.
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT | abi.O_TRUNC,
+            .mode = 0o666,
+            .umask = 0,
+            .open_flags = 0,
+        };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.CREATE, 206, abi.ROOT_ID),
+            std.mem.asBytes(&create_in),
+            &[_][]const u8{"new"},
+        );
+        defer reply.deinit(allocator);
+        const out = try expectEntryOpenOut(&reply, 206);
+        try std.testing.expectEqual(new_id, out.entry.nodeid);
+        try std.testing.expectEqual(@as(u64, 0), out.entry.attr.size);
+    }
+    // Missing NUL terminator -> EINVAL.
+    {
+        const create_in = abi.CreateIn{
+            .flags = abi.O_RDWR | abi.O_CREAT,
+            .mode = 0o666,
+            .umask = 0,
+            .open_flags = 0,
+        };
+        var body_buf: [32]u8 = undefined;
+        @memcpy(body_buf[0..@sizeOf(abi.CreateIn)], std.mem.asBytes(&create_in));
+        @memcpy(body_buf[@sizeOf(abi.CreateIn)..][0..3], "raw");
+        var req_buf: [128]u8 = undefined;
+        const req = buildRequest(
+            &req_buf,
+            makeHeader(abi.CREATE, 207, abi.ROOT_ID),
+            body_buf[0 .. @sizeOf(abi.CreateIn) + 3],
+        );
+        var reply = try fs.handleRaw(allocator, req);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 207, errors.EINVAL);
+    }
+}
+
+test "fuse file ops: large writes/reads across many requests and MAX_WRITE cap" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    var file_id: u64 = undefined;
+    var fh: u64 = undefined;
+    {
+        var reply = try sendCreate(
+            &fs,
+            allocator,
+            300,
+            abi.ROOT_ID,
+            "big",
+            abi.O_RDWR | abi.O_CREAT,
+            0o644,
+            0,
+        );
+        defer reply.deinit(allocator);
+        const out = try expectEntryOpenOut(&reply, 300);
+        file_id = out.entry.nodeid;
+        fh = out.open.fh;
+    }
+
+    const total: usize = 3 * 102400;
+    const expected = try allocator.alloc(u8, total);
+    defer allocator.free(expected);
+    for (0..total) |i| expected[i] = @intCast((i * 31 + 7) % 251);
+
+    const offsets = [_]u64{ 0, 102400, 204800 };
+    for (offsets, 0..) |off, index| {
+        const chunk = expected[@intCast(off)..@intCast(off + 102400)];
+        var reply = try sendWrite(&fs, allocator, 310 + index, file_id, fh, off, chunk);
+        defer reply.deinit(allocator);
+        try expectWriteOut(&reply, 310 + index, 102400);
+    }
+
+    var pos: usize = 0;
+    var unique: u64 = 320;
+    while (pos < total) {
+        var reply = try sendRead(
+            &fs,
+            allocator,
+            unique,
+            file_id,
+            fh,
+            @intCast(pos),
+            @intCast(abi.MAX_READ),
+        );
+        defer reply.deinit(allocator);
+        const hdr = replyHeader(&reply);
+        try std.testing.expectEqual(unique, hdr.unique);
+        try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+        const chunk = replyBody(&reply);
+        try std.testing.expect(chunk.len > 0);
+        try std.testing.expect(chunk.len <= abi.MAX_READ);
+        try std.testing.expectEqualSlices(u8, expected[pos .. pos + chunk.len], chunk);
+        pos += chunk.len;
+        unique += 1;
+    }
+    try std.testing.expectEqual(total, pos);
+    // EOF read returns empty success.
+    {
+        var reply = try sendRead(&fs, allocator, unique, file_id, fh, @intCast(total), 64);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, unique, 0);
+    }
+    const attr = try env.core.getattr(file_id);
+    try std.testing.expectEqual(@as(u64, total), attr.size);
+
+    // Oversized WriteIn size (> MAX_WRITE) -> EINVAL.
+    {
+        const too_big = try allocator.alloc(u8, abi.MAX_WRITE + 1);
+        defer allocator.free(too_big);
+        @memset(too_big, 'A');
+        var reply = try sendWriteRaw(
+            &fs,
+            allocator,
+            350,
+            file_id,
+            fh,
+            0,
+            @intCast(abi.MAX_WRITE + 1),
+            too_big,
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 350, errors.EINVAL);
+    }
+    // Declared size longer than supplied body -> EINVAL.
+    {
+        var reply = try sendWriteRaw(&fs, allocator, 351, file_id, fh, 0, 10, "abc");
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 351, errors.EINVAL);
+    }
+    // READ caps the requested size at MAX_READ.
+    {
+        var reply = try sendRead(
+            &fs,
+            allocator,
+            352,
+            file_id,
+            fh,
+            0,
+            @intCast(abi.MAX_READ + 512),
+        );
+        defer reply.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), replyHeader(&reply).@"error");
+        try std.testing.expectEqual(abi.MAX_READ, replyBody(&reply).len);
+    }
+}
+
+test "fuse file ops: unlink-while-open, rename-over-open, release finalization" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    // Unlink a file while it is open.
+    const x = try env.core.createFile(abi.ROOT_ID, "x", 0o644, 1000, 1001, 1_000);
+    _ = try env.core.writeFile(x.id, 0, "abc", 1_000);
+    const x_vid = x.current_version_id.?;
+    var fh: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 400, x.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        fh = (try expectOpenOut(&reply, 400)).fh;
+    }
+    {
+        var reply = try sendFlush(&fs, allocator, 401, x.id, fh);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 401);
+    }
+    {
+        var reply = try sendFsync(&fs, allocator, 402, x.id, fh);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 402);
+    }
+    {
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.UNLINK, 403, abi.ROOT_ID),
+            null,
+            &[_][]const u8{"x"},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 403);
+    }
+    {
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.LOOKUP, 404, abi.ROOT_ID),
+            null,
+            &[_][]const u8{"x"},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 404, errors.ENOENT);
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 405, x.id, fh, 0, 16);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 405, 3);
+        try std.testing.expectEqualStrings("abc", replyBody(&reply));
+    }
+    {
+        var reply = try sendWrite(&fs, allocator, 406, x.id, fh, 3, "def");
+        defer reply.deinit(allocator);
+        try expectWriteOut(&reply, 406, 3);
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 407, x.id, fh, 0, 16);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 407, 6);
+        try std.testing.expectEqualStrings("abcdef", replyBody(&reply));
+    }
+    var fh2: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 408, x.id, 0);
+        defer reply.deinit(allocator);
+        fh2 = (try expectOpenOut(&reply, 408)).fh;
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 409, x.id, fh2, 0, 16);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 409, 6);
+        try std.testing.expectEqualStrings("abcdef", replyBody(&reply));
+    }
+    // First release leaves the inode alive for the second handle.
+    {
+        var reply = try sendRelease(&fs, allocator, 410, x.id, fh);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 410);
+    }
+    {
+        const attr = try env.core.getattr(x.id);
+        try std.testing.expectEqual(@as(u32, 0), attr.nlink);
+    }
+    // Second release finalizes the inode and deadens its version.
+    {
+        var reply = try sendRelease(&fs, allocator, 411, x.id, fh2);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 411);
+    }
+    try std.testing.expectError(error.NotFound, env.core.getattr(x.id));
+    {
+        const vinfo = try namespace.getVersionInfo(&env.core.index, x_vid);
+        try std.testing.expectEqual(types.VersionState.dead, vinfo.state);
+        try std.testing.expect(!vinfo.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    // FLUSH/FSYNC/RELEASE with an unknown handle map to ENOENT.
+    {
+        var reply = try sendFlush(&fs, allocator, 412, x.id, 77777);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 412, errors.ENOENT);
+    }
+    {
+        var reply = try sendFsync(&fs, allocator, 413, x.id, 77777);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 413, errors.ENOENT);
+    }
+    {
+        var reply = try sendRelease(&fs, allocator, 414, x.id, 77777);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 414, errors.ENOENT);
+    }
+
+    // Rename over an open target keeps old data until the last close.
+    const src = try env.core.createFile(abi.ROOT_ID, "new", 0o644, 1000, 1001, 2_000);
+    _ = try env.core.writeFile(src.id, 0, "new", 2_000);
+    const dst = try env.core.createFile(abi.ROOT_ID, "old", 0o644, 1000, 1001, 2_000);
+    _ = try env.core.writeFile(dst.id, 0, "old", 2_000);
+    const dst_vid = dst.current_version_id.?;
+    var old_fh: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 415, dst.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        old_fh = (try expectOpenOut(&reply, 415)).fh;
+    }
+    {
+        const rename_in = abi.RenameIn{ .newdir = abi.ROOT_ID };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.RENAME, 416, abi.ROOT_ID),
+            std.mem.asBytes(&rename_in),
+            &[_][]const u8{ "new", "old" },
+        );
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 416);
+    }
+    {
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.LOOKUP, 417, abi.ROOT_ID),
+            null,
+            &[_][]const u8{"old"},
+        );
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 417);
+        try std.testing.expectEqual(src.id, out.nodeid);
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 418, dst.id, old_fh, 0, 8);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 418, 3);
+        try std.testing.expectEqualStrings("old", replyBody(&reply));
+    }
+    {
+        var reply = try sendRelease(&fs, allocator, 419, dst.id, old_fh);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 419);
+    }
+    try std.testing.expectError(error.NotFound, env.core.getattr(dst.id));
+    {
+        const vinfo = try namespace.getVersionInfo(&env.core.index, dst_vid);
+        try std.testing.expectEqual(types.VersionState.dead, vinfo.state);
+    }
+    // The renamed source remains readable.
+    {
+        var open_reply = try sendOpen(&fs, allocator, 420, src.id, 0);
+        defer open_reply.deinit(allocator);
+        const out = try expectOpenOut(&open_reply, 420);
+        var read_reply = try sendRead(&fs, allocator, 421, src.id, out.fh, 0, 8);
+        defer read_reply.deinit(allocator);
+        try expectReplyOkPayload(&read_reply, 421, 3);
+        try std.testing.expectEqualStrings("new", replyBody(&read_reply));
+    }
+}
+
+test "fuse file ops: archived read recall and clean-copy eviction on RELEASE" {
+    const allocator = std.testing.allocator;
+    const slots = [_]?[]const u8{"T1"};
+    var env = try test_support.TapeEnv.init(1_000, &slots, 100_000, .{});
+    defer env.deinit();
+    try env.core.initializeTape("T1", 1_000);
+
+    const f = try env.core.createFile(abi.ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_100);
+    const vid = f.current_version_id.?;
+
+    _ = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 16));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    {
+        const sealed = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(types.VersionState.archived, sealed.state);
+        try std.testing.expect(!sealed.staged_copy);
+    }
+
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    var fh: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 500, f.id, 0);
+        defer reply.deinit(allocator);
+        fh = (try expectOpenOut(&reply, 500)).fh;
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 501, f.id, fh, 0, 16);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 501, 5);
+        try std.testing.expectEqualStrings("hello", replyBody(&reply));
+    }
+    {
+        const recalled = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(types.VersionState.archived, recalled.state);
+        try std.testing.expect(recalled.staged_copy);
+    }
+    try std.testing.expect((try env.core.stagingUsageBytes()) > 0);
+    {
+        var reply = try sendRelease(&fs, allocator, 502, f.id, fh);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 502);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    {
+        const evicted = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(types.VersionState.archived, evicted.state);
+        try std.testing.expect(!evicted.staged_copy);
+    }
+
+    // Reopen and read again: recall happens again and is evicted on release.
+    var fh2: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 503, f.id, 0);
+        defer reply.deinit(allocator);
+        fh2 = (try expectOpenOut(&reply, 503)).fh;
+    }
+    {
+        var reply = try sendRead(&fs, allocator, 504, f.id, fh2, 0, 16);
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 504, 5);
+        try std.testing.expectEqualStrings("hello", replyBody(&reply));
+    }
+    {
+        const recalled = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expect(recalled.staged_copy);
+    }
+    try std.testing.expect((try env.core.stagingUsageBytes()) > 0);
+    {
+        var reply = try sendRelease(&fs, allocator, 505, f.id, fh2);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 505);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    {
+        const evicted = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expect(!evicted.staged_copy);
     }
 }
