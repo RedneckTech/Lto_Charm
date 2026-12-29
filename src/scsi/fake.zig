@@ -19,6 +19,7 @@ pub const FakeOptions = struct {
 pub const FakeSlot = struct {
     barcode: ?[]u8 = null,
     present: bool = false,
+    blocks: std.ArrayList([]u8) = .empty,
 };
 
 const Addresses = struct {
@@ -74,6 +75,18 @@ fn writeU24(dest: []u8, value: usize) void {
     dest[2] = @intCast(value & 0xFF);
 }
 
+fn readU24(src: []const u8) u32 {
+    return (@as(u32, src[0]) << 16) |
+        (@as(u32, src[1]) << 8) |
+        @as(u32, src[2]);
+}
+
+fn usedBytes(blocks: []const []u8) u64 {
+    var total: u64 = 0;
+    for (blocks) |block| total += @as(u64, @intCast(block.len));
+    return total;
+}
+
 pub const FakeLibrary = struct {
     gpa: std.mem.Allocator,
     slots: []FakeSlot,
@@ -96,8 +109,10 @@ pub const FakeLibrary = struct {
         const slots = try gpa.alloc(FakeSlot, options.slots.len);
         var built: usize = 0;
         errdefer {
-            for (slots[0..built]) |slot| {
+            for (slots[0..built]) |*slot| {
                 if (slot.barcode) |barcode| gpa.free(barcode);
+                for (slot.blocks.items) |block| gpa.free(block);
+                slot.blocks.deinit(gpa);
             }
             gpa.free(slots);
         }
@@ -108,7 +123,7 @@ pub const FakeLibrary = struct {
             if (entry) |text| {
                 if (text.len > 0) barcode = try gpa.dupe(u8, text);
             }
-            slots[i] = .{ .barcode = barcode, .present = present };
+            slots[i] = .{ .barcode = barcode, .present = present, .blocks = .empty };
             built = i + 1;
         }
 
@@ -140,8 +155,10 @@ pub const FakeLibrary = struct {
     }
 
     pub fn deinit(self: *FakeLibrary) void {
-        for (self.slots) |slot| {
+        for (self.slots) |*slot| {
             if (slot.barcode) |barcode| self.gpa.free(barcode);
+            for (slot.blocks.items) |block| self.gpa.free(block);
+            slot.blocks.deinit(self.gpa);
         }
         self.gpa.free(self.slots);
         self.gpa.free(self.serial);
@@ -155,18 +172,237 @@ pub const FakeLibrary = struct {
         };
     }
 
+    pub fn driveTransport(self: *FakeLibrary) transport.Transport {
+        return .{
+            .ctx = self,
+            .vtable = &.{ .execute = executeDrive },
+        };
+    }
+
+    pub fn appendRawBlock(self: *FakeLibrary, slot: u32, bytes: []const u8) !void {
+        if (slot == 0 or @as(usize, slot) > self.slots.len) return error.InvalidSlot;
+        const copy = try self.gpa.dupe(u8, bytes);
+        errdefer self.gpa.free(copy);
+        try self.slots[slot - 1].blocks.append(self.gpa, copy);
+    }
+
+    fn loadedBlocks(self: *FakeLibrary) *std.ArrayList([]u8) {
+        const idx: usize = @intCast(self.loaded_slot.? - 1);
+        return &self.slots[idx].blocks;
+    }
+
+    fn clearBlocks(self: *FakeLibrary, blocks: *std.ArrayList([]u8)) void {
+        for (blocks.items) |block| self.gpa.free(block);
+        blocks.clearRetainingCapacity();
+    }
+
+    fn executeDrive(ctx: *anyopaque, cmd: *const transport.Command, result: *transport.Result) transport.Error!void {
+        const self: *FakeLibrary = @ptrCast(@alignCast(ctx));
+        result.* = .{};
+        if (cmd.cdb[0] == 0x12) {
+            self.inquiryWith(cmd, result, 1, self.drive_vendor[0..], self.drive_product[0..]);
+            return;
+        }
+        if (self.loaded_slot == null) {
+            setCheckCondition(result, 0x02, 0x3A, 0);
+            return;
+        }
+        switch (cmd.cdb[0]) {
+            0x0A => try self.driveWrite6(cmd, result),
+            0x08 => self.driveRead6(cmd, result),
+            0x2B => self.driveLocate10(cmd, result),
+            0x11 => self.driveSpace6(cmd, result),
+            0x01 => self.driveRewind(result),
+            0x34 => self.driveReadPosition(cmd, result),
+            0x19 => self.driveErase6(cmd, result),
+            0x4D => self.driveLogSense(cmd, result),
+            else => setCheckCondition(result, 0x05, 0x20, 0),
+        }
+    }
+
+    fn driveWrite6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) transport.Error!void {
+        const length: usize = @intCast(readU24(cmd.cdb[2..5]));
+        if (cmd.data.len < length) return error.TransportFailed;
+        const blocks = self.loadedBlocks();
+        const used = usedBytes(blocks.items);
+        if (used + @as(u64, @intCast(length)) > self.capacity_bytes) {
+            setCheckCondition(result, 0x0D, 0x00, 0x02);
+            return;
+        }
+        if (self.position < blocks.items.len) {
+            while (blocks.items.len > self.position) {
+                const removed = blocks.pop().?;
+                self.gpa.free(removed);
+            }
+        }
+        const copy = self.gpa.dupe(u8, cmd.data[0..length]) catch return error.TransportFailed;
+        blocks.append(self.gpa, copy) catch {
+            self.gpa.free(copy);
+            return error.TransportFailed;
+        };
+        self.position += 1;
+        result.status = transport.Status.good;
+        result.residual = 0;
+    }
+
+    fn driveRead6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        const requested: usize = @intCast(readU24(cmd.cdb[2..5]));
+        const available = @min(requested, cmd.data.len);
+        const blocks = self.loadedBlocks();
+        if (self.position >= blocks.items.len) {
+            setCheckCondition(result, 0x08, 0x00, 0x05);
+            return;
+        }
+        const block = blocks.items[self.position];
+        if (block.len > available) {
+            result.* = .{};
+            result.status = transport.Status.check_condition;
+            result.sense[0] = 0xF0;
+            result.sense[2] = 0x20;
+            const diff: u32 = @intCast(@min(block.len - available, std.math.maxInt(u32)));
+            std.mem.writeInt(u32, result.sense[3..7], diff, .big);
+            result.sense_len = 18;
+            result.residual = @as(i32, @intCast(available)) - @as(i32, @intCast(block.len));
+            return;
+        }
+        if (block.len > 0) @memcpy(cmd.data[0..block.len], block);
+        result.status = transport.Status.good;
+        result.residual = @intCast(cmd.data.len - block.len);
+        result.sense_len = 0;
+        self.position += 1;
+    }
+
+    fn driveLocate10(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        const object: u32 = std.mem.readInt(u32, cmd.cdb[3..7], .big);
+        const blocks = self.loadedBlocks();
+        if (@as(u64, object) > blocks.items.len) {
+            setCheckCondition(result, 0x08, 0x00, 0x05);
+            return;
+        }
+        self.position = @intCast(object);
+        result.status = transport.Status.good;
+        result.residual = 0;
+    }
+
+    fn driveSpace6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        const code = cmd.cdb[1] & 0x07;
+        if (code == 3) {
+            self.position = self.loadedBlocks().items.len;
+            result.status = transport.Status.good;
+            result.residual = 0;
+            return;
+        }
+        if (code != 0) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        const raw = readU24(cmd.cdb[2..5]);
+        const delta: i64 = if ((raw & 0x0080_0000) != 0)
+            @as(i64, raw) - 0x0100_0000
+        else
+            @as(i64, raw);
+        const length: i64 = @intCast(self.loadedBlocks().items.len);
+        var next: i64 = @as(i64, @intCast(self.position)) + delta;
+        if (next < 0) next = 0;
+        if (next > length) next = length;
+        self.position = @intCast(next);
+        result.status = transport.Status.good;
+        result.residual = 0;
+    }
+
+    fn driveRewind(self: *FakeLibrary, result: *transport.Result) void {
+        self.position = 0;
+        result.status = transport.Status.good;
+        result.residual = 0;
+    }
+
+    fn driveReadPosition(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        if ((cmd.cdb[1] & 0x1F) != 0) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        var resp: [20]u8 = @splat(0);
+        if (self.position == 0) resp[0] = 0x80;
+        const position: u32 = @intCast(@min(self.position, std.math.maxInt(u32)));
+        std.mem.writeInt(u32, resp[4..8], position, .big);
+        std.mem.writeInt(u32, resp[8..12], position, .big);
+        const copied = @min(resp.len, cmd.data.len);
+        if (copied > 0) @memcpy(cmd.data[0..copied], resp[0..copied]);
+        result.status = transport.Status.good;
+        result.residual = @intCast(cmd.data.len - copied);
+        result.sense_len = 0;
+    }
+
+    fn driveErase6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        if ((cmd.cdb[1] & 0x01) == 0) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        self.clearBlocks(self.loadedBlocks());
+        self.position = 0;
+        result.status = transport.Status.good;
+        result.residual = 0;
+    }
+
+    fn driveLogSense(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        if ((cmd.cdb[2] & 0x3F) != 0x31) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        if (self.fail_log_sense) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        const blocks = self.loadedBlocks();
+        const max_mib: u32 = @intCast(@min(self.capacity_bytes / 1_048_576, std.math.maxInt(u32)));
+        const used = usedBytes(blocks.items);
+        const remaining: u64 = if (self.capacity_bytes > used) self.capacity_bytes - used else 0;
+        const remaining_mib: u32 = @intCast(@min(remaining / 1_048_576, std.math.maxInt(u32)));
+
+        var resp: [28]u8 = @splat(0);
+        resp[0] = 0x31;
+        resp[3] = 24;
+        resp[4] = 0x00;
+        resp[5] = 0x02;
+        resp[6] = 0x00;
+        resp[7] = 4;
+        resp[12] = 0x00;
+        resp[13] = 0x01;
+        resp[14] = 0x00;
+        resp[15] = 4;
+        std.mem.writeInt(u32, resp[16..20], remaining_mib, .big);
+        resp[20] = 0x00;
+        resp[21] = 0x03;
+        resp[22] = 0x00;
+        resp[23] = 4;
+        std.mem.writeInt(u32, resp[24..28], max_mib, .big);
+
+        const copied = @min(resp.len, cmd.data.len);
+        if (copied > 0) @memcpy(cmd.data[0..copied], resp[0..copied]);
+        result.status = transport.Status.good;
+        result.residual = @intCast(cmd.data.len - copied);
+        result.sense_len = 0;
+    }
+
     fn executeChanger(ctx: *anyopaque, cmd: *const transport.Command, result: *transport.Result) transport.Error!void {
         const self: *FakeLibrary = @ptrCast(@alignCast(ctx));
         result.* = .{};
         switch (cmd.cdb[0]) {
-            0x12 => self.inquiry(cmd, result),
+            0x12 => self.inquiryWith(cmd, result, 8, self.changer_vendor[0..], self.changer_product[0..]),
             0xB8 => self.readElementStatus(cmd, result),
             0xA5 => self.moveMedium(cmd, result),
             else => setCheckCondition(result, 0x05, 0x20, 0),
         }
     }
 
-    fn inquiry(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+    fn inquiryWith(
+        self: *FakeLibrary,
+        cmd: *const transport.Command,
+        result: *transport.Result,
+        device_type: u8,
+        vendor: []const u8,
+        product: []const u8,
+    ) void {
         const evpd = (cmd.cdb[1] & 0x01) != 0;
         if (evpd) {
             if (cmd.cdb[2] != 0x80) {
@@ -185,10 +421,10 @@ pub const FakeLibrary = struct {
         }
 
         var resp: [36]u8 = @splat(0);
-        resp[0] = 8;
+        resp[0] = device_type;
         resp[4] = 31;
-        @memcpy(resp[8..16], &self.changer_vendor);
-        @memcpy(resp[16..32], &self.changer_product);
+        @memcpy(resp[8..16], vendor[0..8]);
+        @memcpy(resp[16..32], product[0..16]);
         @memcpy(resp[32..36], "0001");
         copyResponse(cmd, result, &resp, std.mem.readInt(u16, cmd.cdb[3..][0..2], .big));
     }
