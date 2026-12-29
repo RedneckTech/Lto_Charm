@@ -167,7 +167,7 @@ Supported opcodes (the dispatcher returns `-ENOSYS` for any other opcode):
 | `RENAME2` (45) | `Rename2In` + two NUL-terminated names; only flags `0` and `RENAME_NOREPLACE` are accepted (`NOREPLACE` checks the target does not exist under the core lock). Any other flags (`RENAME_EXCHANGE`, `RENAME_WHITEOUT`, unknown) return `-EINVAL`. |
 | `LINK` (13) | `LinkIn` (`oldnodeid`) + new `name\0` in `header.nodeid` directory; returns `EntryOut` for the linked inode. |
 | `OPEN` (14) | `OpenIn`. If `O_TRUNC` is set, truncates the inode to 0 before creating the handle (a failed truncate leaves no handle). `Core.openHandle` accepts regular files only (`IsDir` -> `-EISDIR`; symlink -> `-EINVAL`). Returns `OpenOut{ fh, open_flags=0, backing_id=0 }`. |
-| `CREATE` (35) | `CreateIn` + `name\0`; permissions `(mode & 0o7777) & ~umask`. Creates the file and opens a handle, or opens an existing entry (details below). Returns `EntryOut` followed by `OpenOut`. |
+| `CREATE` (35) | `CreateIn` + `name\0`; permissions `(mode & 0o7777) & ~umask`; type bits in `mode` are ignored and this always creates a regular file. Creates the file and opens a handle, or opens an existing entry (details below). Returns `EntryOut` followed by `OpenOut`. |
 | `READ` (15) | `ReadIn`. Resolves `fh` to its inode, clamps size to `MAX_READ`, reads up to EOF via `Core.readFile` (triggering recall of an archived version), returns bytes (empty at/past EOF). |
 | `WRITE` (16) | `WriteIn` + data. Validates `size <= body_remaining` and `size <= MAX_WRITE` (`-EINVAL` otherwise). `O_APPEND` handles use the current inode size as offset, computed under the same `core_mutex` acquisition as the write. Returns `WriteOut{ size }`. |
 | `FLUSH` (25) | `FlushIn`; validates `fh`; releases all POSIX locks held by `lock_owner` on that inode (flock namespace untouched); returns empty success. |
@@ -180,7 +180,7 @@ Supported opcodes (the dispatcher returns `-ENOSYS` for any other opcode):
 | `GETLK` (31) | `LkIn`; returns conflicting lock (start/end/type/pid) from the selected namespace, or `F_UNLCK` with zeroed fields if none. |
 | `SETLK` (32) | `LkIn`; non-blocking lock set/unlock; returns `-EAGAIN` on conflict. |
 | `SETLKW` (33) | `LkIn`; blocking lock set (`unlock` is non-blocking); waits until acquired or interrupted (`-EINTR`). |
-| `INTERRUPT` (36) | `InterruptIn{ unique }`; if request `unique` is a registered blocked `SETLKW`, marks it interrupted and wakes waiters (returns empty success). If no pending request matches, replies `-EAGAIN`. |
+| `INTERRUPT` (36) | `InterruptIn{ unique }`; if request `unique` is a registered blocked `SETLKW`, marks it interrupted and wakes waiters (sends no reply bytes, like `FORGET`). If no pending request matches, replies `-EAGAIN`. |
 | `FORGET` (2) / `BATCH_FORGET` (42) | Accepted with no reply bytes; no lookup-count state. |
 | `INIT` (26) | Negotiation described above. |
 | `DESTROY` (38) | Empty success reply; sets `destroyed`; server stops. |
@@ -189,10 +189,11 @@ Explicitly unsupported:
 
 - **xattrs:** `SETXATTR` (21), `GETXATTR` (22), `LISTXATTR` (23), and
   `REMOVEXATTR` (24) return `-EOPNOTSUPP`.
-- **Special file kinds:** `MKNOD`/`CREATE` do not create FIFOs, sockets,
-  character/block devices, or other non-regular kinds; `MKNOD` with such a
-  type returns `-EOPNOTSUPP` (and namespace kind is limited to file, dir,
-  symlink).
+- **Special file kinds:** `MKNOD` with a non-regular file type (FIFO, socket,
+  character/block device, or any `S_IFMT` other than `S_IFREG`) returns
+  `-EOPNOTSUPP`; the namespace only has file, dir, and symlink kinds. `CREATE`
+  does not check `S_IFMT` and masks the mode to `0o7777`, so type bits (e.g. a
+  FIFO bit pattern) are ignored and it creates a regular file.
 - **Other opcodes** fall through to the dispatcher default and return
   `-ENOSYS`: `READDIRPLUS` (44), `IOCTL` (39), `BMAP` (37), `POLL` (40),
   `FALLOCATE` (43), `LSEEK` (46), `COPY_FILE_RANGE` (47), `SYNCFS` (50),
@@ -336,8 +337,8 @@ in `GETLK` conflicts.)
   `-EINTR`. The pending entry is removed by defer.
 - `INTERRUPT`: looks up `InterruptIn.unique` in `Fs.pending`; if present,
   sets the token and calls `Manager.wakeAll()` (broadcasts the condition), so
-  the blocked waiter wakes and returns `-EINTR`. If nobody is pending for that
-  request id, replies `-EAGAIN`.
+  the blocked waiter wakes and returns `-EINTR`; on success `INTERRUPT` sends
+  no reply bytes. If nobody is pending for that request id, replies `-EAGAIN`.
 - Locking is advisory only: it does not block `READ`/`WRITE` in the server.
   Blocking waits never hold `core_mutex`, so namespace and I/O requests from
   other workers proceed; the blocked request still consumes one of the four
@@ -425,14 +426,19 @@ LTO_CHARM_FUSE_TESTS=1 zig build test -Doptimize=ReleaseSafe
   worker.
 - A blocking `SETLKW` occupies one worker thread while waiting; with the
   default four workers, four blocked lock requests can tie up all workers.
-  Waiters are woken on unlock/interrupt but there is no server-side request
-  timeout.
+  Every opcode — including unlock `SETLK`, `SETLKW`, and `INTERRUPT` — goes
+  through the same FIFO worker queue with no out-of-band dispatch path, so
+  once all four workers are blocked in `SETLKW`, neither unlock nor
+  `INTERRUPT` can be processed and the mount wedges until unmount. Waiter
+  wakeups on unlock/interrupt only happen if a worker is free to run those
+  requests; there is no server-side request timeout.
 - Lock state is in-memory only, advisory, and not shared across mounts or
   persisted across restarts; there is no deadlock detection.
-- Unsupported filesystem kinds (FIFOs, sockets, devices), xattrs, and
-  unsupported opcodes (`READDIRPLUS`, `IOCTL`, `LSEEK`, `FALLOCATE`,
-  `COPY_FILE_RANGE`, `STATX`, `SYNCFS`, `TMPFILE`, `BMAP`, `POLL`) are
-  rejected with `EOPNOTSUPP`/`ENOSYS` rather than emulated.
+- xattrs are rejected with `-EOPNOTSUPP`; unsupported opcodes
+  (`READDIRPLUS`, `IOCTL`, `LSEEK`, `FALLOCATE`, `COPY_FILE_RANGE`, `STATX`,
+  `SYNCFS`, `TMPFILE`, `BMAP`, `POLL`) return `-ENOSYS`; special file types
+  are rejected by `MKNOD` with `-EOPNOTSUPP` (but `CREATE` ignores `S_IFMT`
+  and creates a regular file). See the opcode and special-kind notes above.
 - `READDIR` does not synthesize `.` and `..`; it returns stored directory
   entries sorted by name.
 - Stale `open_handles` rows from a killed process remain in the index until
