@@ -7,6 +7,7 @@ pub const FakeModel = enum { tl2000, ts3100, storeever_1_8_g2 };
 pub const FakeOptions = struct {
     model: FakeModel = .tl2000,
     slots: []const ?[]const u8 = &.{}, // null empty, "" present unlabelled, else barcode
+    mail_slot: ?[]const u8 = null, // null empty, "" present unlabelled, else barcode
     capacity_bytes: u64 = 8 * 1024 * 1024, // multiple of 1 MiB
     initial_loaded_slot: ?u32 = null,
     changer_vendor: ?[]const u8 = null,
@@ -91,6 +92,8 @@ pub const FakeLibrary = struct {
     gpa: std.mem.Allocator,
     slots: []FakeSlot,
     loaded_slot: ?u32,
+    io_present: bool,
+    io_cartridge: ?[]u8,
     position: usize,
     capacity_bytes: u64,
     fail_next_move: bool = false,
@@ -127,6 +130,14 @@ pub const FakeLibrary = struct {
             built = i + 1;
         }
 
+        var io_present = false;
+        var io_cartridge: ?[]u8 = null;
+        errdefer if (io_cartridge) |barcode| gpa.free(barcode);
+        if (options.mail_slot) |entry| {
+            io_present = true;
+            if (entry.len > 0) io_cartridge = try gpa.dupe(u8, entry);
+        }
+
         const serial = try gpa.dupe(u8, options.serial);
         errdefer gpa.free(serial);
 
@@ -142,6 +153,8 @@ pub const FakeLibrary = struct {
             .gpa = gpa,
             .slots = slots,
             .loaded_slot = loaded_slot,
+            .io_present = io_present,
+            .io_cartridge = io_cartridge,
             .position = 0,
             .capacity_bytes = options.capacity_bytes,
             .model = model,
@@ -161,6 +174,7 @@ pub const FakeLibrary = struct {
             slot.blocks.deinit(self.gpa);
         }
         self.gpa.free(self.slots);
+        if (self.io_cartridge) |barcode| self.gpa.free(barcode);
         self.gpa.free(self.serial);
         self.* = undefined;
     }
@@ -489,9 +503,16 @@ pub const FakeLibrary = struct {
                 const address = self.addresses.io_element;
                 if (address >= start_address and (num_elements == 0 or num_elements >= 1) and used + desc_len <= buffer.len) {
                     first_address = address;
+                    var barcode: ?[]const u8 = null;
+                    if (self.io_present) {
+                        if (self.io_cartridge) |tag| {
+                            if (tag.len > 0) barcode = tag;
+                        }
+                    }
                     used = appendDescriptor(buffer[0..], used, desc_len, voltag, .{
                         .address = address,
-                        .full = false,
+                        .full = self.io_present,
+                        .barcode = barcode,
                     });
                     count = 1;
                 }
@@ -574,6 +595,37 @@ pub const FakeLibrary = struct {
                     result.residual = 0;
                     return;
                 }
+            }
+        }
+
+        const io = self.addresses.io_element;
+        if (source == io and destination >= self.addresses.storage_base and self.io_present) {
+            const offset: usize = @intCast(destination - self.addresses.storage_base);
+            if (offset < self.slots.len and !self.slots[offset].present) {
+                const slot = &self.slots[offset];
+                if (slot.barcode) |old| self.gpa.free(old);
+                slot.barcode = self.io_cartridge;
+                slot.present = true;
+                self.io_cartridge = null;
+                self.io_present = false;
+                result.status = transport.Status.good;
+                result.residual = 0;
+                return;
+            }
+        }
+
+        if (destination == io and source >= self.addresses.storage_base and !self.io_present) {
+            const offset: usize = @intCast(source - self.addresses.storage_base);
+            if (offset < self.slots.len and self.slots[offset].present) {
+                const slot = &self.slots[offset];
+                self.io_cartridge = slot.barcode;
+                self.io_present = true;
+                slot.barcode = null;
+                slot.present = false;
+                self.clearBlocks(&slot.blocks);
+                result.status = transport.Status.good;
+                result.residual = 0;
+                return;
             }
         }
 

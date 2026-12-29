@@ -87,6 +87,14 @@ pub const ScsiBackend = struct {
         gpa.destroy(self);
     }
 
+    pub fn importCartridge(self: *ScsiBackend, slot: u32) Library.MoveError!void {
+        return self.library.importCartridge(slot);
+    }
+
+    pub fn exportCartridge(self: *ScsiBackend, slot: u32) Library.MoveError!void {
+        return self.library.exportCartridge(slot);
+    }
+
     pub fn backend(self: *ScsiBackend) TapeBackend {
         return .{ .ctx = self, .vtable = &vtable };
     }
@@ -231,6 +239,42 @@ test "scsi backend: Core seal, tape swap, and recall round-trip through fake SCS
     defer alloc.free(out);
     try std.testing.expectEqual(@as(usize, 200_000), try core.readFile(file.id, 0, out, 4000));
     try std.testing.expectEqualSlices(u8, pattern, out);
+}
+
+test "scsi backend: mail-slot import and export delegate through ScsiBackend" {
+    const alloc = std.testing.allocator;
+
+    const fake_lib = try alloc.create(fake.FakeLibrary);
+    defer alloc.destroy(fake_lib);
+    fake_lib.* = try fake.FakeLibrary.init(alloc, .{
+        .model = .tl2000,
+        .slots = &.{ "T1", null },
+        .mail_slot = "M1",
+    });
+    defer fake_lib.deinit();
+
+    const library = try Library.init(alloc, fake_lib.changerTransport());
+    const drive = try Drive.init(alloc, fake_lib.driveTransport(), .{
+        .max_block_bytes = 64 * 1024,
+        .max_record_bytes = 1024 * 1024,
+    });
+    const scsi = try ScsiBackend.create(alloc, library, drive);
+    defer scsi.destroy();
+
+    try scsi.importCartridge(2);
+    try std.testing.expect(fake_lib.slots[1].present);
+    try std.testing.expectEqualStrings("M1", fake_lib.slots[1].barcode.?);
+    try std.testing.expect(!fake_lib.io_present);
+    try std.testing.expect(fake_lib.io_cartridge == null);
+
+    try scsi.exportCartridge(2);
+    try std.testing.expect(!fake_lib.slots[1].present);
+    try std.testing.expect(fake_lib.slots[1].barcode == null);
+    try std.testing.expect(fake_lib.io_present);
+    try std.testing.expectEqualStrings("M1", fake_lib.io_cartridge.?);
+
+    try std.testing.expectError(error.InvalidSlot, scsi.importCartridge(0));
+    try std.testing.expectError(error.SlotEmpty, scsi.exportCartridge(2));
 }
 
 test "scsi backend: open fails cleanly for missing device paths" {

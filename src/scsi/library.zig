@@ -6,10 +6,22 @@ const backend_mod = @import("../tape/backend.zig");
 const fake = @import("fake.zig");
 
 pub const Library = struct {
+    pub const MoveError = error{
+        NoMailSlot,
+        MailSlotEmpty,
+        MailSlotFull,
+        SlotEmpty,
+        SlotOccupied,
+        InvalidSlot,
+        MoveFailed,
+        ReadFailed,
+    };
+
     gpa: std.mem.Allocator,
     transport: transport.Transport,
     profile: profile.LibraryProfile,
     storage_addresses: []u16 = &.{},
+    io_addresses: []u16 = &.{},
     drive_address: ?u16 = null,
 
     pub fn init(gpa: std.mem.Allocator, t: transport.Transport) !Library {
@@ -40,7 +52,37 @@ pub const Library = struct {
     pub fn deinit(self: *Library) void {
         if (self.storage_addresses.len > 0) self.gpa.free(self.storage_addresses);
         self.storage_addresses = &.{};
+        if (self.io_addresses.len > 0) self.gpa.free(self.io_addresses);
+        self.io_addresses = &.{};
         self.drive_address = null;
+    }
+
+    fn clearIoAddresses(self: *Library) void {
+        if (self.io_addresses.len > 0) self.gpa.free(self.io_addresses);
+        self.io_addresses = &.{};
+    }
+
+    fn replaceIoAddresses(self: *Library, elements: []const cdb.Element) void {
+        if (elements.len == 0) {
+            self.clearIoAddresses();
+            return;
+        }
+        const addresses = self.gpa.alloc(u16, elements.len) catch {
+            self.clearIoAddresses();
+            return;
+        };
+        for (elements, 0..) |element, i| addresses[i] = element.address;
+        if (self.io_addresses.len > 0) self.gpa.free(self.io_addresses);
+        self.io_addresses = addresses;
+    }
+
+    fn refreshIoAddresses(self: *Library) void {
+        const io_elements = self.readElements(cdb.ElementType.import_export) catch {
+            self.clearIoAddresses();
+            return;
+        };
+        defer cdb.freeElements(self.gpa, io_elements);
+        self.replaceIoAddresses(io_elements);
     }
 
     fn readElements(self: *Library, element_type: u8) backend_mod.Error![]cdb.Element {
@@ -72,6 +114,8 @@ pub const Library = struct {
         const old_addresses = self.storage_addresses;
         self.storage_addresses = new_addresses;
         if (old_addresses.len > 0) self.gpa.free(old_addresses);
+
+        self.refreshIoAddresses();
 
         const slots = allocator.alloc(backend_mod.SlotStatus, storage.len) catch return error.ReadFailed;
         var built: usize = 0;
@@ -176,7 +220,65 @@ pub const Library = struct {
         self.transport.execute(&cmd, &result) catch return error.UnloadFailed;
         if (result.checkCondition() or result.status != transport.Status.good) return error.UnloadFailed;
     }
+
+    pub fn importCartridge(self: *Library, slot: u32) Library.MoveError!void {
+        var inv = self.inventory(self.gpa) catch return error.ReadFailed;
+        defer inv.deinit(self.gpa);
+
+        if (slot == 0 or @as(usize, slot) > inv.slots.len) return error.InvalidSlot;
+        const idx: usize = @intCast(slot - 1);
+
+        const io_elements = self.readElements(cdb.ElementType.import_export) catch return error.ReadFailed;
+        defer cdb.freeElements(self.gpa, io_elements);
+        var io_element: ?cdb.Element = null;
+        for (io_elements) |element| {
+            if (io_element == null or element.address < io_element.?.address) io_element = element;
+        }
+        const io = io_element orelse return error.NoMailSlot;
+        if (!io.full) return error.MailSlotEmpty;
+        if (inv.slots[idx].present) return error.SlotOccupied;
+
+        const move = cdb.moveMedium(0, io.address, self.storage_addresses[idx]);
+        var cmd = transport.Command{
+            .cdb = move.bytes,
+            .cdb_len = move.len,
+            .direction = .none,
+        };
+        var result = transport.Result{};
+        self.transport.execute(&cmd, &result) catch return error.MoveFailed;
+        if (result.checkCondition() or result.status != transport.Status.good) return error.MoveFailed;
+    }
+
+    pub fn exportCartridge(self: *Library, slot: u32) Library.MoveError!void {
+        var inv = self.inventory(self.gpa) catch return error.ReadFailed;
+        defer inv.deinit(self.gpa);
+
+        if (slot == 0 or @as(usize, slot) > inv.slots.len) return error.InvalidSlot;
+        const idx: usize = @intCast(slot - 1);
+        if (!inv.slots[idx].present) return error.SlotEmpty;
+
+        const io_elements = self.readElements(cdb.ElementType.import_export) catch return error.ReadFailed;
+        defer cdb.freeElements(self.gpa, io_elements);
+        var io_element: ?cdb.Element = null;
+        for (io_elements) |element| {
+            if (io_element == null or element.address < io_element.?.address) io_element = element;
+        }
+        const io = io_element orelse return error.NoMailSlot;
+        if (io.full) return error.MailSlotFull;
+
+        const move = cdb.moveMedium(0, self.storage_addresses[idx], io.address);
+        var cmd = transport.Command{
+            .cdb = move.bytes,
+            .cdb_len = move.len,
+            .direction = .none,
+        };
+        var result = transport.Result{};
+        self.transport.execute(&cmd, &result) catch return error.MoveFailed;
+        if (result.checkCondition() or result.status != transport.Status.good) return error.MoveFailed;
+    }
 };
+
+pub const MoveError = Library.MoveError;
 
 test "scsi library: inventory reports slots, barcodes, and loaded-drive overlay" {
     const alloc = std.testing.allocator;
@@ -332,5 +434,118 @@ test "scsi library: profiles, io element exclusion, and changer error mapping" {
         fake_lib.fail_next_read_element = true;
         try std.testing.expectError(error.ReadFailed, lib.inventory(alloc));
         try std.testing.expect(!fake_lib.fail_next_read_element);
+    }
+}
+
+test "scsi library: mail-slot import and export move cartridges and report state" {
+    const alloc = std.testing.allocator;
+
+    const fake_lib = try alloc.create(fake.FakeLibrary);
+    defer alloc.destroy(fake_lib);
+    fake_lib.* = try fake.FakeLibrary.init(alloc, .{
+        .model = .tl2000,
+        .slots = &.{ "T1", null },
+        .mail_slot = "M1",
+    });
+    defer fake_lib.deinit();
+
+    var lib = try Library.init(alloc, fake_lib.changerTransport());
+    defer lib.deinit();
+
+    try lib.importCartridge(2);
+    try std.testing.expect(fake_lib.slots[1].present);
+    try std.testing.expectEqualStrings("M1", fake_lib.slots[1].barcode.?);
+    try std.testing.expect(!fake_lib.io_present);
+    try std.testing.expect(fake_lib.io_cartridge == null);
+    try std.testing.expectEqual(@as(usize, 1), lib.io_addresses.len);
+    try std.testing.expectEqual(fake_lib.addresses.io_element, lib.io_addresses[0]);
+    {
+        var inv = try lib.inventory(alloc);
+        defer inv.deinit(alloc);
+        try std.testing.expect(inv.slots[1].present);
+        try std.testing.expectEqualStrings("M1", inv.slots[1].barcode.?);
+    }
+
+    try lib.exportCartridge(2);
+    try std.testing.expect(!fake_lib.slots[1].present);
+    try std.testing.expect(fake_lib.slots[1].barcode == null);
+    try std.testing.expect(fake_lib.io_present);
+    try std.testing.expectEqualStrings("M1", fake_lib.io_cartridge.?);
+    {
+        var inv = try lib.inventory(alloc);
+        defer inv.deinit(alloc);
+        try std.testing.expect(!inv.slots[1].present);
+    }
+
+    try std.testing.expectError(error.InvalidSlot, lib.importCartridge(0));
+    try std.testing.expectError(error.InvalidSlot, lib.importCartridge(99));
+    try std.testing.expectError(error.SlotEmpty, lib.exportCartridge(2));
+}
+
+test "scsi library: mail-slot error mapping" {
+    const alloc = std.testing.allocator;
+
+    // Empty mail slot: import reports MailSlotEmpty; export succeeds.
+    {
+        const fake_lib = try alloc.create(fake.FakeLibrary);
+        defer alloc.destroy(fake_lib);
+        fake_lib.* = try fake.FakeLibrary.init(alloc, .{
+            .model = .tl2000,
+            .slots = &.{"T1"},
+            .mail_slot = null,
+        });
+        defer fake_lib.deinit();
+
+        var lib = try Library.init(alloc, fake_lib.changerTransport());
+        defer lib.deinit();
+
+        try std.testing.expectError(error.MailSlotEmpty, lib.importCartridge(1));
+        try std.testing.expect(fake_lib.slots[0].present);
+        try std.testing.expect(!fake_lib.io_present);
+
+        try lib.exportCartridge(1);
+        try std.testing.expect(!fake_lib.slots[0].present);
+        try std.testing.expect(fake_lib.io_present);
+        try std.testing.expectEqualStrings("T1", fake_lib.io_cartridge.?);
+    }
+
+    // Full mail slot and occupied slot.
+    {
+        const fake_lib = try alloc.create(fake.FakeLibrary);
+        defer alloc.destroy(fake_lib);
+        fake_lib.* = try fake.FakeLibrary.init(alloc, .{
+            .model = .tl2000,
+            .slots = &.{"T1"},
+            .mail_slot = "M1",
+        });
+        defer fake_lib.deinit();
+
+        var lib = try Library.init(alloc, fake_lib.changerTransport());
+        defer lib.deinit();
+
+        try std.testing.expectError(error.MailSlotFull, lib.exportCartridge(1));
+        try std.testing.expectError(error.SlotOccupied, lib.importCartridge(1));
+    }
+
+    // MOVE MEDIUM failure maps to MoveFailed.
+    {
+        const fake_lib = try alloc.create(fake.FakeLibrary);
+        defer alloc.destroy(fake_lib);
+        fake_lib.* = try fake.FakeLibrary.init(alloc, .{
+            .model = .tl2000,
+            .slots = &.{ "T1", null },
+            .mail_slot = "M1",
+        });
+        defer fake_lib.deinit();
+
+        var lib = try Library.init(alloc, fake_lib.changerTransport());
+        defer lib.deinit();
+
+        fake_lib.fail_next_move = true;
+        try std.testing.expectError(error.MoveFailed, lib.importCartridge(2));
+        try std.testing.expect(!fake_lib.fail_next_move);
+        try std.testing.expect(fake_lib.io_present);
+        try std.testing.expectEqualStrings("M1", fake_lib.io_cartridge.?);
+        try std.testing.expect(!fake_lib.slots[1].present);
     }
 }
