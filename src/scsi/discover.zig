@@ -13,7 +13,7 @@ pub const ResolveOptions = struct {
 };
 
 fn readVpdPage80(io: std.Io, path: []const u8, buffer: *[1024]u8) !usize {
-    var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only });
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
     defer file.close(io);
     return try file.readPositionalAll(io, buffer, 0);
 }
@@ -34,7 +34,7 @@ pub fn resolve(
             });
             defer allocator.free(class_path);
 
-            var dir = std.Io.Dir.openDirAbsolute(io, class_path, .{ .iterate = true }) catch
+            var dir = std.Io.Dir.cwd().openDir(io, class_path, .{ .iterate = true }) catch
                 return error.SysfsUnavailable;
             defer dir.close(io);
 
@@ -81,7 +81,7 @@ pub fn listGenericDevices(
     });
     defer allocator.free(class_path);
 
-    var dir = std.Io.Dir.openDirAbsolute(io, class_path, .{ .iterate = true }) catch
+    var dir = std.Io.Dir.cwd().openDir(io, class_path, .{ .iterate = true }) catch
         return error.SysfsUnavailable;
     defer dir.close(io);
 
@@ -155,9 +155,9 @@ test "scsi discover: resolves serial through sysfs vpd page 80 and handles paths
     defer allocator.free(sg2);
     try makeDir(io, sg2);
 
-    const notsg = try std.fs.path.join(allocator, &.{ root, "class", "scsi_generic", "notsg" });
+    const notsg = try std.fs.path.join(allocator, &.{ root, "class", "scsi_generic", "notsg", "device" });
     defer allocator.free(notsg);
-    try makeDir(io, notsg);
+    try writePage(io, allocator, notsg, &[_]u8{ 0, 0x80, 0, 4, 'S', 'E', 'R', '9' });
 
     const options = ResolveOptions{ .sysfs_root = root, .dev_root = "/dev" };
 
@@ -168,6 +168,12 @@ test "scsi discover: resolves serial through sysfs vpd page 80 and handles paths
     try std.testing.expectError(
         error.DeviceNotFound,
         resolve(io, allocator, .{ .serial = "MISSING" }, options),
+    );
+
+    // The non-"sg" directory carries a valid serial page and must still be ignored.
+    try std.testing.expectError(
+        error.DeviceNotFound,
+        resolve(io, allocator, .{ .serial = "SER9" }, options),
     );
 
     const path_selector = "/dev/disk/by-path/pci-0000:00:1f.2-scsi-0:0:0:0";
@@ -219,5 +225,19 @@ test "scsi discover: lists generic devices sorted and reports missing sysfs" {
     try std.testing.expectError(
         error.SysfsUnavailable,
         listGenericDevices(io, allocator, missing),
+    );
+
+    // Relative nonexistent roots must map to SysfsUnavailable, not panic.
+    const missing_relative = ResolveOptions{
+        .sysfs_root = "relative/nonexistent-lto-charm-sysfs",
+        .dev_root = "/dev",
+    };
+    try std.testing.expectError(
+        error.SysfsUnavailable,
+        resolve(io, allocator, .{ .serial = "X" }, missing_relative),
+    );
+    try std.testing.expectError(
+        error.SysfsUnavailable,
+        listGenericDevices(io, allocator, missing_relative),
     );
 }
