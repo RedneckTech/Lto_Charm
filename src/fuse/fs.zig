@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const errors = @import("errors.zig");
+const locks = @import("locks.zig");
 const types = @import("../types.zig");
 const namespace = @import("../namespace.zig");
 const Core = @import("../core.zig").Core;
@@ -24,15 +25,23 @@ pub const Fs = struct {
     gpa: std.mem.Allocator,
     core: *Core,
     core_mutex: std.Io.Mutex = .init,
-    initialized: bool = false,
-    destroyed: bool = false,
+    locks: locks.Manager,
+    pending_mutex: std.Io.Mutex = .init,
+    pending: std.AutoHashMapUnmanaged(u64, *std.atomic.Value(bool)) = .empty,
+    initialized: std.atomic.Value(bool) = .init(false),
+    destroyed: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: std.mem.Allocator, core: *Core) Fs {
-        return .{ .gpa = gpa, .core = core };
+        return .{
+            .gpa = gpa,
+            .core = core,
+            .locks = locks.Manager.init(core.io, gpa),
+        };
     }
 
     pub fn deinit(self: *Fs) void {
-        _ = self;
+        self.locks.deinit();
+        self.pending.deinit(self.gpa);
     }
 
     pub fn lockCore(self: *Fs) void {
@@ -57,7 +66,7 @@ pub const Fs = struct {
             return self.handleInit(allocator, header, body);
         }
 
-        if (!self.initialized) {
+        if (!self.initialized.load(.acquire)) {
             return errorReply(allocator, header.unique, errors.EIO);
         }
 
@@ -92,6 +101,10 @@ pub const Fs = struct {
             abi.FLUSH => self.handleFlush(allocator, header, body),
             abi.FSYNC => self.handleFsync(allocator, header, body),
             abi.RELEASE => self.handleRelease(allocator, header, body),
+            abi.GETLK => self.handleGetlk(allocator, header, body),
+            abi.SETLK => self.handleSetlk(allocator, header, body, false),
+            abi.SETLKW => self.handleSetlk(allocator, header, body, true),
+            abi.INTERRUPT => self.handleInterrupt(allocator, header, body),
             abi.FORGET, abi.BATCH_FORGET => .{},
             abi.DESTROY => self.handleDestroy(allocator, header),
             else => errorReply(allocator, header.unique, errors.ENOSYS),
@@ -122,7 +135,7 @@ pub const Fs = struct {
         out.time_gran = 1;
 
         const reply = try appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
-        self.initialized = true;
+        self.initialized.store(true, .release);
         return reply;
     }
 
@@ -615,12 +628,16 @@ pub const Fs = struct {
         const result = self.core.getHandle(flush_in.fh);
         self.unlockCore();
 
-        if (result) |_| {} else |err| return errorReply(
+        const handle = result catch |err| return errorReply(
             allocator,
             header.unique,
             errors.errnoFromError(err),
         );
-        // Task 9: release POSIX locks owned by flush_in.lock_owner.
+        self.locks.releaseOwner(handle.inode_id, flush_in.lock_owner, false) catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
         return appendReply(allocator, header.unique, 0, &.{});
     }
 
@@ -660,10 +677,130 @@ pub const Fs = struct {
 
     fn releaseHandle(self: *Fs, release_in: abi.ReleaseIn, now_ns: i64) !void {
         const handle = try self.core.getHandle(release_in.fh);
-        // Task 9: release flock state for handle.inode_id when
-        // release_in.release_flags & abi.FUSE_RELEASE_FLOCK_UNLOCK != 0.
-        _ = handle;
+        if (release_in.release_flags & abi.FUSE_RELEASE_FLOCK_UNLOCK != 0) {
+            try self.locks.releaseOwner(handle.inode_id, release_in.lock_owner, true);
+        }
         try self.core.closeHandle(release_in.fh, now_ns);
+    }
+
+    fn handleGetlk(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.LkIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const in = readStruct(abi.LkIn, body[0..@sizeOf(abi.LkIn)]);
+        const kind = lockKindFromWire(in.lk.type) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const inode_id = self.handleInode(in.fh) catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        const flock = (in.lk_flags & abi.FUSE_LK_FLOCK) != 0;
+        const query = locks.LockRange{
+            .start = in.lk.start,
+            .end = in.lk.end,
+            .kind = kind,
+            .pid = in.lk.pid,
+            .owner = in.owner,
+        };
+        const conflict = self.locks.get(inode_id, in.owner, flock, query) catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        const out = abi.LkOut{ .lk = if (conflict) |c| .{
+            .start = c.start,
+            .end = c.end,
+            .type = @backingInt(c.kind),
+            .pid = c.pid,
+        } else .{
+            .start = 0,
+            .end = 0,
+            .type = @backingInt(locks.LockType.unlock),
+            .pid = 0,
+        } };
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleSetlk(
+        self: *Fs,
+        allocator: std.mem.Allocator,
+        header: abi.InHeader,
+        body: []const u8,
+        wait: bool,
+    ) !Reply {
+        if (body.len < @sizeOf(abi.LkIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const in = readStruct(abi.LkIn, body[0..@sizeOf(abi.LkIn)]);
+        const kind = lockKindFromWire(in.lk.type) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const inode_id = self.handleInode(in.fh) catch |err| return errorReply(
+            allocator,
+            header.unique,
+            errors.errnoFromError(err),
+        );
+        const flock = (in.lk_flags & abi.FUSE_LK_FLOCK) != 0;
+        const want = locks.LockRange{
+            .start = in.lk.start,
+            .end = in.lk.end,
+            .kind = kind,
+            .pid = in.lk.pid,
+            .owner = in.owner,
+        };
+        const blocking = wait and kind != .unlock;
+
+        var token = std.atomic.Value(bool).init(false);
+        var token_registered = false;
+        if (blocking) {
+            self.pending_mutex.lockUncancelable(self.core.io);
+            self.pending.put(self.gpa, header.unique, &token) catch |err| {
+                self.pending_mutex.unlock(self.core.io);
+                return errorReply(allocator, header.unique, errors.errnoFromError(err));
+            };
+            self.pending_mutex.unlock(self.core.io);
+            token_registered = true;
+        }
+        defer {
+            if (token_registered) {
+                self.pending_mutex.lockUncancelable(self.core.io);
+                if (self.pending.get(header.unique)) |registered| {
+                    if (registered == &token) _ = self.pending.remove(header.unique);
+                }
+                self.pending_mutex.unlock(self.core.io);
+            }
+        }
+
+        self.locks.set(inode_id, flock, want, blocking, if (blocking) &token else null) catch |err| {
+            return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        };
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleInterrupt(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.InterruptIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const in = readStruct(abi.InterruptIn, body[0..@sizeOf(abi.InterruptIn)]);
+        var found = false;
+        self.pending_mutex.lockUncancelable(self.core.io);
+        if (self.pending.get(in.unique)) |token| {
+            token.store(true, .release);
+            found = true;
+        }
+        self.pending_mutex.unlock(self.core.io);
+        if (found) {
+            self.locks.wakeAll();
+            return .{};
+        }
+        return errorReply(allocator, header.unique, errors.EAGAIN);
+    }
+
+    fn handleInode(self: *Fs, fh: u64) !u64 {
+        self.lockCore();
+        defer self.unlockCore();
+        const handle = try self.core.getHandle(fh);
+        return handle.inode_id;
     }
 
     fn handleOpendir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
@@ -755,7 +892,7 @@ pub const Fs = struct {
 
     fn handleDestroy(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader) !Reply {
         const reply = try appendReply(allocator, header.unique, 0, &.{});
-        self.destroyed = true;
+        self.destroyed.store(true, .release);
         return reply;
     }
 };
@@ -779,6 +916,15 @@ fn dtType(kind: types.Kind) u32 {
         .file => abi.DT_REG,
         .dir => abi.DT_DIR,
         .symlink => abi.DT_LNK,
+    };
+}
+
+fn lockKindFromWire(raw: u32) ?locks.LockType {
+    return switch (raw) {
+        @backingInt(locks.LockType.read) => .read,
+        @backingInt(locks.LockType.write) => .write,
+        @backingInt(locks.LockType.unlock) => .unlock,
+        else => null,
     };
 }
 
@@ -1015,7 +1161,7 @@ test "fuse fs: ops before INIT return EIO; unknown opcode ENOSYS; forget has no 
         const out_hdr = readStruct(abi.OutHeader, reply.slice());
         try std.testing.expectEqual(@as(u64, 11), out_hdr.unique);
         try std.testing.expectEqual(@as(i32, 0), out_hdr.@"error");
-        try std.testing.expect(fs.destroyed);
+        try std.testing.expect(fs.destroyed.load(.acquire));
     }
 }
 
@@ -2831,5 +2977,370 @@ test "fuse file ops: archived read recall and clean-copy eviction on RELEASE" {
     {
         const evicted = try namespace.getVersionInfo(&env.core.index, vid);
         try std.testing.expect(!evicted.staged_copy);
+    }
+}
+
+fn makeLkIn(
+    fh: u64,
+    owner: u64,
+    lock_type: u32,
+    start: u64,
+    end: u64,
+    pid: u32,
+    lk_flags: u32,
+) abi.LkIn {
+    return .{
+        .fh = fh,
+        .owner = owner,
+        .lk = .{ .start = start, .end = end, .type = lock_type, .pid = pid },
+        .lk_flags = lk_flags,
+        .padding = 0,
+    };
+}
+
+fn sendLk(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    lk_in: abi.LkIn,
+) !Reply {
+    return sendOp(
+        fs,
+        allocator,
+        makeHeader(opcode, unique, nodeid),
+        std.mem.asBytes(&lk_in),
+        &[_][]const u8{},
+    );
+}
+
+fn expectLkOut(reply: *const Reply, unique: u64) !abi.FileLock {
+    try expectReplyOkPayload(reply, unique, @sizeOf(abi.LkOut));
+    return readStruct(abi.LkOut, replyBody(reply)).lk;
+}
+
+const RawLkRequest = struct {
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    lk_in: abi.LkIn,
+};
+
+const RawResult = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    ok: bool = false,
+    unique: u64 = 0,
+    status: i32 = 0,
+    err: ?anyerror = null,
+};
+
+fn rawLkThread(fs: *Fs, spec: RawLkRequest, result: *RawResult) void {
+    const allocator = std.heap.page_allocator;
+    var req_buf: [@sizeOf(abi.InHeader) + @sizeOf(abi.LkIn)]u8 = undefined;
+    const req = buildRequest(
+        &req_buf,
+        makeHeader(spec.opcode, spec.unique, spec.nodeid),
+        std.mem.asBytes(&spec.lk_in),
+    );
+    var reply = fs.handleRaw(allocator, req) catch |err| {
+        result.err = err;
+        result.done.store(true, .release);
+        return;
+    };
+    defer reply.deinit(allocator);
+    if (reply.slice().len < @sizeOf(abi.OutHeader)) {
+        result.err = error.UnexpectedReplyLength;
+    } else {
+        const hdr = readStruct(abi.OutHeader, reply.slice()[0..@sizeOf(abi.OutHeader)]);
+        result.ok = true;
+        result.unique = hdr.unique;
+        result.status = hdr.@"error";
+    }
+    result.done.store(true, .release);
+}
+
+fn waitForPending(fs: *Fs, unique: u64) !void {
+    var attempts: usize = 0;
+    while (attempts < 200) : (attempts += 1) {
+        fs.pending_mutex.lockUncancelable(fs.core.io);
+        const found = fs.pending.get(unique) != null;
+        fs.pending_mutex.unlock(fs.core.io);
+        if (found) return;
+        try std.Io.sleep(fs.core.io, std.Io.Duration.fromMilliseconds(5), .awake);
+    }
+    return error.PendingTimeout;
+}
+
+test "fuse locks: GETLK/SETLK/SETLKW through handles and FLUSH/RELEASE cleanup" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const file = try env.core.createFile(abi.ROOT_ID, "f", 0o644, 1000, 1001, 1_000);
+
+    var fh1: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 2, file.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        fh1 = (try expectOpenOut(&reply, 2)).fh;
+    }
+    var fh2: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 3, file.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        fh2 = (try expectOpenOut(&reply, 3)).fh;
+    }
+
+    // SETLK fh1 owner 100 write [0,9].
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_WRLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 10, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 10);
+    }
+
+    // GETLK fh2 owner 200 write [0,9] sees the conflicting write lock.
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.GETLK, 11, file.id, lk);
+        defer reply.deinit(allocator);
+        const conflict = try expectLkOut(&reply, 11);
+        try std.testing.expectEqual(@as(u64, 0), conflict.start);
+        try std.testing.expectEqual(@as(u64, 9), conflict.end);
+        try std.testing.expectEqual(@as(u32, 1), conflict.type);
+        try std.testing.expectEqual(@as(u32, 1234), conflict.pid);
+    }
+
+    // GETLK with a read query also conflicts with a write lock.
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_RDLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.GETLK, 12, file.id, lk);
+        defer reply.deinit(allocator);
+        const conflict = try expectLkOut(&reply, 12);
+        try std.testing.expectEqual(@as(u32, 1), conflict.type);
+    }
+
+    // SETLK fh2 owner 200 write [0,9] non-blocking -> EAGAIN.
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 13, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 13, errors.EAGAIN);
+    }
+
+    // Unlock fh1 owner 100; GETLK now reports F_UNLCK with zero range.
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_UNLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 14, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 14);
+    }
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.GETLK, 15, file.id, lk);
+        defer reply.deinit(allocator);
+        const conflict = try expectLkOut(&reply, 15);
+        try std.testing.expectEqual(@as(u64, 0), conflict.start);
+        try std.testing.expectEqual(@as(u64, 0), conflict.end);
+        try std.testing.expectEqual(@as(u32, 2), conflict.type);
+        try std.testing.expectEqual(@as(u32, 0), conflict.pid);
+    }
+
+    // Re-lock with a POSIX lock, then FLUSH fh1 lock_owner=100 releases it.
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_WRLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 16, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 16);
+    }
+    {
+        const flush_in = abi.FlushIn{ .fh = fh1, .unused = 0, .padding = 0, .lock_owner = 100 };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.FLUSH, 17, file.id),
+            std.mem.asBytes(&flush_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 17);
+    }
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.GETLK, 18, file.id, lk);
+        defer reply.deinit(allocator);
+        const conflict = try expectLkOut(&reply, 18);
+        try std.testing.expectEqual(@as(u32, 2), conflict.type);
+    }
+
+    // BSD flock namespace: fh1 owner 100 whole-file write; fh2 flock write
+    // conflicts; RELEASE with FLOCK_UNLOCK releases it so fh2 succeeds.
+    const max = std.math.maxInt(u64);
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_WRLCK), 0, max, 1234, abi.FUSE_LK_FLOCK);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 19, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 19);
+    }
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, max, 5678, abi.FUSE_LK_FLOCK);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 20, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 20, errors.EAGAIN);
+    }
+    {
+        const release_in = abi.ReleaseIn{
+            .fh = fh1,
+            .flags = 0,
+            .release_flags = abi.FUSE_RELEASE_FLOCK_UNLOCK,
+            .lock_owner = 100,
+        };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.RELEASE, 21, file.id),
+            std.mem.asBytes(&release_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 21);
+    }
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, max, 5678, abi.FUSE_LK_FLOCK);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 22, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 22);
+    }
+}
+
+test "fuse locks: blocking SETLKW wakes when another handle unlocks and INTERRUPT cancels" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1_000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const file = try env.core.createFile(abi.ROOT_ID, "f", 0o644, 1000, 1001, 1_000);
+
+    var fh1: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 2, file.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        fh1 = (try expectOpenOut(&reply, 2)).fh;
+    }
+    var fh2: u64 = undefined;
+    {
+        var reply = try sendOpen(&fs, allocator, 3, file.id, abi.O_RDWR);
+        defer reply.deinit(allocator);
+        fh2 = (try expectOpenOut(&reply, 3)).fh;
+    }
+
+    // fh1 owner 100 holds write [0,9].
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_WRLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 10, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 10);
+    }
+
+    // Blocking SETLKW on fh2 unique 77 should stay blocked while fh1 holds.
+    var wake_result: RawResult = .{};
+    const wake_spec = RawLkRequest{
+        .opcode = abi.SETLKW,
+        .unique = 77,
+        .nodeid = file.id,
+        .lk_in = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0),
+    };
+    const t1 = try std.Thread.spawn(.{}, rawLkThread, .{ &fs, wake_spec, &wake_result });
+    try waitForPending(&fs, 77);
+    try std.Io.sleep(fs.core.io, std.Io.Duration.fromMilliseconds(20), .awake);
+    try std.testing.expect(!wake_result.done.load(.acquire));
+
+    // Unlock via fh1 -> blocked SETLKW completes with error 0.
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_UNLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 11, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 11);
+    }
+    t1.join();
+    try std.testing.expect(wake_result.done.load(.acquire));
+    try std.testing.expect(wake_result.err == null);
+    try std.testing.expect(wake_result.ok);
+    try std.testing.expectEqual(@as(u64, 77), wake_result.unique);
+    try std.testing.expectEqual(@as(i32, 0), wake_result.status);
+
+    // Unlock owner 200's newly acquired lock.
+    {
+        const lk = makeLkIn(fh2, 200, @intCast(abi.F_UNLCK), 0, 9, 5678, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 12, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 12);
+    }
+
+    // Hold write again, spawn blocking SETLKW unique 78, then INTERRUPT it.
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_WRLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 13, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 13);
+    }
+    var cancel_result: RawResult = .{};
+    const cancel_spec = RawLkRequest{
+        .opcode = abi.SETLKW,
+        .unique = 78,
+        .nodeid = file.id,
+        .lk_in = makeLkIn(fh2, 200, @intCast(abi.F_WRLCK), 0, 9, 5678, 0),
+    };
+    const t2 = try std.Thread.spawn(.{}, rawLkThread, .{ &fs, cancel_spec, &cancel_result });
+    try waitForPending(&fs, 78);
+    try std.Io.sleep(fs.core.io, std.Io.Duration.fromMilliseconds(20), .awake);
+    try std.testing.expect(!cancel_result.done.load(.acquire));
+
+    // INTERRUPT targeting unique 78 succeeds with no reply bytes.
+    {
+        const interrupt_in = abi.InterruptIn{ .unique = 78 };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.INTERRUPT, 90, 0),
+            std.mem.asBytes(&interrupt_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), reply.slice().len);
+    }
+    t2.join();
+    try std.testing.expect(cancel_result.done.load(.acquire));
+    try std.testing.expect(cancel_result.err == null);
+    try std.testing.expect(cancel_result.ok);
+    try std.testing.expectEqual(@as(u64, 78), cancel_result.unique);
+    try std.testing.expectEqual(@as(i32, -errors.EINTR), cancel_result.status);
+
+    // INTERRUPT for an unknown unique returns -EAGAIN.
+    {
+        const interrupt_in = abi.InterruptIn{ .unique = 999_999 };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.INTERRUPT, 91, 0),
+            std.mem.asBytes(&interrupt_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 91, errors.EAGAIN);
+    }
+
+    // Unlock fh1's remaining lock.
+    {
+        const lk = makeLkIn(fh1, 100, @intCast(abi.F_UNLCK), 0, 9, 1234, 0);
+        var reply = try sendLk(&fs, allocator, abi.SETLK, 14, file.id, lk);
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 14);
     }
 }

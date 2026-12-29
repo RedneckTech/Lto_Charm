@@ -177,7 +177,7 @@ fn handleRequest(pool: *Pool, request: []u8) void {
         };
     }
 
-    if (pool.fs.destroyed) {
+    if (pool.fs.destroyed.load(.acquire)) {
         pool.stop_flag.store(true, .release);
     }
 }
