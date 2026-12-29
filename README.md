@@ -6,7 +6,7 @@
 
 `lto_charm` turns an LTO tape library into bulk storage you use like any other HDD-based NAS: mount it over NFS or Samba, then open, edit, create, rename, and delete files with normal tools and file managers.
 
-> **Status:** Early development. Phase 1A (core foundation) is complete, the Phase 1B tape engine — tape format, emulator, sealing, recall, and reclaim — is implemented, and the Phase 1C FUSE layer is implemented. SCSI hardware and appliance work remain for Plans 1D–1E.
+> **Status:** Early development. Phase 1A (core foundation) is complete, the Phase 1B tape engine — tape format, emulator, sealing, recall, and reclaim — is implemented, the Phase 1C FUSE layer is implemented, and the Phase 1D SCSI backend — SG_IO changer/drive, LTO-3/4 profiles, and manual hardware checklist — is implemented with hardware-free fake tests (real-hardware checklist open). Appliance, shares, UI, and installer remain Plan 1E.
 
 ## How it works
 
@@ -47,7 +47,8 @@ Phase 3 broadens this to more hardware, multiple drives, and Windows/macOS clien
 - [x] Phase 1A: core foundation (SQLite index, namespace, staging)
 - [x] Phase 1B: tape engine, emulator, seal/recall/reclaim
 - [x] Phase 1C: FUSE layer — direct /dev/fuse, mount helper, handles, locks, mmap
-- [ ] Phase 1D–1E: SCSI hardware, appliance/shares/UI/installer
+- [x] Phase 1D: SCSI backend — SG_IO changer/drive, LTO-3/4 profiles, manual hardware checklist
+- [ ] Phase 1E: appliance — config, daemon/CLI, Python dashboard, NFS/Samba, installer
 
 ## Development
 
@@ -60,7 +61,7 @@ Planned repository layout:
 | `src/` | Zig core: index, namespace, staging, tape, FUSE, CLI/daemon |
 | `vendor/sqlite/` | SQLite 3.46.1 amalgamation |
 | `docs/superpowers/` | Design spec and implementation plans |
-| `docs/` | Documentation: [FUSE layer](docs/fuse.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
+| `docs/` | Documentation: [FUSE layer](docs/fuse.md), [SCSI backend](docs/scsi.md), [real-hardware checklist](docs/hardware-checklist.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
 | `web/` | Plain Python 3 dashboard (later phase) |
 
 Commands (available once the Phase 1A scaffold lands):
@@ -71,6 +72,8 @@ zig fmt --check build.zig src
 ```
 
 Mounted FUSE integration tests are opt-in: run `LTO_CHARM_FUSE_TESTS=1 zig build test` on a host with `/dev/fuse` and `fusermount3` available. Without the variable, or where mounting is unavailable, those tests are skipped cleanly.
+
+SCSI backend tests use the in-process fake SCSI library/drive (`src/scsi/fake.zig`) and need no hardware; real-hardware validation follows [docs/hardware-checklist.md](docs/hardware-checklist.md).
 
 CI runs the format check and the test suite (Debug and ReleaseSafe) on every push and pull request. Tests use temporary directories and the emulated tape backend; real SCSI hardware acceptance is a separate manual checklist.
 
