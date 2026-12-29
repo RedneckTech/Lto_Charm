@@ -1,4 +1,5 @@
 const std = @import("std");
+const types = @import("types.zig");
 const test_support = @import("test_support.zig");
 
 pub const SCRATCH_ID_BASE: u64 = 1 << 63; // never a SQLite version id (max i64)
@@ -94,6 +95,42 @@ pub const Staging = struct {
         try self.syncDir();
     }
 
+    pub fn statfs(self: *Staging) !types.Statfs {
+        const LinuxStatfs = extern struct {
+            f_type: i64,
+            f_bsize: i64,
+            f_blocks: u64,
+            f_bfree: u64,
+            f_bavail: u64,
+            f_files: u64,
+            f_ffree: u64,
+            f_fsid: [2]i32,
+            f_namelen: i64,
+            f_frsize: i64,
+            f_flags: i64,
+            f_spare: [4]i64,
+        };
+        var raw: LinuxStatfs = undefined;
+        const rc = std.os.linux.syscall2(.fstatfs, @intCast(self.dir.handle), @intFromPtr(&raw));
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {},
+            .BADF => return error.BadFileDescriptor,
+            .NOTDIR => return error.NotDir,
+            .NOMEM => return error.OutOfMemory,
+            else => return error.Unexpected,
+        }
+        return .{
+            .blocks = raw.f_blocks,
+            .bfree = raw.f_bfree,
+            .bavail = raw.f_bavail,
+            .files = raw.f_files,
+            .ffree = raw.f_ffree,
+            .bsize = clampStatfsSize(raw.f_bsize),
+            .namelen = clampStatfsNamelen(raw.f_namelen),
+            .frsize = clampStatfsSize(raw.f_frsize),
+        };
+    }
+
     /// Sum of sizes of all blob files currently in the staging root (including scratch ids).
     pub fn usageBytes(self: *Staging) !u64 {
         var it = self.dir.iterate();
@@ -143,6 +180,17 @@ pub const Staging = struct {
         try dir_file.sync(self.io);
     }
 };
+
+fn clampStatfsSize(raw: i64) u32 {
+    if (raw <= 0) return 4096;
+    const capped: u64 = @min(@as(u64, @intCast(raw)), std.math.maxInt(u32));
+    return @intCast(@max(capped, 512));
+}
+
+fn clampStatfsNamelen(raw: i64) u32 {
+    if (raw <= 0) return 255;
+    return @intCast(@min(@as(u64, @intCast(raw)), std.math.maxInt(u32)));
+}
 
 fn blobName(version_id: u64, buf: *[32]u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{version_id});
@@ -298,4 +346,23 @@ test "staging: sync flushes directory entry for newly created blobs" {
     // The directory-sync helper succeeds on the staging directory.
     try stage.syncDir();
     try stage.syncDir();
+}
+
+test "staging: statfs reports positive capacity and sane fields" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "stage");
+    defer alloc.free(root);
+
+    var stage = try Staging.init(std.testing.io, root);
+    defer stage.deinit();
+
+    const st = try stage.statfs();
+    try std.testing.expect(st.blocks > 0);
+    try std.testing.expect(st.bsize >= 512);
+    try std.testing.expect(st.frsize >= 512);
+    try std.testing.expect(st.namelen > 0);
+    try std.testing.expect(st.bfree <= st.blocks);
+    try std.testing.expect(st.bavail <= st.bfree);
 }

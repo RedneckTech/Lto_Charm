@@ -63,6 +63,14 @@ pub const Fs = struct {
         return switch (header.opcode) {
             abi.LOOKUP => self.handleLookup(allocator, header, body),
             abi.GETATTR => self.handleGetattr(allocator, header, body),
+            abi.SETATTR => self.handleSetattr(allocator, header, body),
+            abi.ACCESS => self.handleAccess(allocator, header, body),
+            abi.STATFS => self.handleStatfs(allocator, header, body),
+            abi.SETXATTR,
+            abi.GETXATTR,
+            abi.LISTXATTR,
+            abi.REMOVEXATTR,
+            => errorReply(allocator, header.unique, errors.EOPNOTSUPP),
             abi.READLINK => self.handleReadlink(allocator, header, body),
             abi.SYMLINK => self.handleSymlink(allocator, header, body),
             abi.MKNOD => self.handleMknod(allocator, header, body),
@@ -123,6 +131,95 @@ pub const Fs = struct {
             return errorReply(allocator, header.unique, errors.errnoFromError(err));
         };
         const out = attrOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleSetattr(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.SetattrIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const in = readStruct(abi.SetattrIn, body[0..@sizeOf(abi.SetattrIn)]);
+        const now = self.nowNs();
+
+        self.lockCore();
+        const result = self.applySetattr(header.nodeid, in, now);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = attrOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn applySetattr(self: *Fs, nodeid: u64, in: abi.SetattrIn, now: i64) !types.Inode {
+        const current = try self.core.getattr(nodeid);
+
+        if (in.valid & abi.FATTR_MODE != 0) {
+            try self.core.chmod(nodeid, @intCast(in.mode & 0o7777), now);
+        }
+        if (in.valid & (abi.FATTR_UID | abi.FATTR_GID) != 0) {
+            try self.core.chown(
+                nodeid,
+                if (in.valid & abi.FATTR_UID != 0) in.uid else null,
+                if (in.valid & abi.FATTR_GID != 0) in.gid else null,
+                now,
+            );
+        }
+        if (in.valid & abi.FATTR_SIZE != 0) {
+            try self.core.truncate(nodeid, in.size, now);
+        }
+
+        const atime_now = in.valid & abi.FATTR_ATIME_NOW != 0;
+        const mtime_now = in.valid & abi.FATTR_MTIME_NOW != 0;
+        if ((in.valid & (abi.FATTR_ATIME | abi.FATTR_MTIME)) != 0 or atime_now or mtime_now) {
+            const atime: i64 = if (atime_now)
+                now
+            else if (in.valid & abi.FATTR_ATIME != 0)
+                setattrTimeNs(in.atime, in.atimensec)
+            else
+                current.atime_ns;
+            const mtime: i64 = if (mtime_now)
+                now
+            else if (in.valid & abi.FATTR_MTIME != 0)
+                setattrTimeNs(in.mtime, in.mtimensec)
+            else
+                current.mtime_ns;
+            try self.core.utimens(nodeid, atime, mtime, now);
+        }
+        return self.core.getattr(nodeid);
+    }
+
+    fn handleAccess(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len != 0 and body.len < @sizeOf(abi.AccessIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+
+        self.lockCore();
+        const result = self.core.getattr(header.nodeid);
+        self.unlockCore();
+
+        if (result) |_| {} else |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleStatfs(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        _ = body;
+        self.lockCore();
+        const result = self.core.statfs();
+        self.unlockCore();
+
+        const st = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = abi.StatfsOut{ .st = .{
+            .blocks = st.blocks,
+            .bfree = st.bfree,
+            .bavail = st.bavail,
+            .files = st.files,
+            .ffree = st.ffree,
+            .bsize = st.bsize,
+            .namelen = 255,
+            .frsize = st.frsize,
+            .padding = 0,
+            .spare = .{ 0, 0, 0, 0, 0, 0 },
+        } };
         return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
     }
 
@@ -477,6 +574,11 @@ pub fn typeBits(kind: types.Kind) u32 {
         .dir => abi.S_IFDIR,
         .symlink => abi.S_IFLNK,
     };
+}
+
+fn setattrTimeNs(sec: u64, nsec: u32) i64 {
+    const total: u128 = @as(u128, sec) * 1_000_000_000 + nsec;
+    return if (total > @as(u128, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(total);
 }
 
 fn nsToSec(ns: i64) u64 {
@@ -1466,5 +1568,185 @@ test "fuse namespace: readdir alignment, dirent types, and small-buffer pages" {
         var reply = try fs.handleRaw(allocator, req);
         defer reply.deinit(allocator);
         try expectReplyError(&reply, 508, errors.EINVAL);
+    }
+}
+
+fn expectAttrOut(reply: *const Reply, unique: u64) !abi.AttrOut {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.AttrOut)), reply.slice().len);
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+    return readStruct(abi.AttrOut, replyBody(reply));
+}
+
+fn setattrOnce(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    unique: u64,
+    nodeid: u64,
+    in: abi.SetattrIn,
+) !Reply {
+    return sendOp(fs, allocator, makeHeader(abi.SETATTR, unique, nodeid), std.mem.asBytes(&in), &[_][]const u8{});
+}
+
+test "fuse attrs: SETATTR mode, owner, size, times preserves unspecified" {
+    const allocator = std.testing.allocator;
+    const base_now: i64 = 5_000_000_000;
+    var env = try test_support.TestEnv.init(base_now);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const f = try env.core.createFile(abi.ROOT_ID, "f", 0o644, 1000, 1001, 6_000_000_000);
+    _ = try env.core.writeFile(f.id, 0, "hello", 6_000_000_000);
+
+    // Combined mode, owner, size, and explicit times.
+    {
+        var in: abi.SetattrIn = std.mem.zeroes(abi.SetattrIn);
+        in.valid = abi.FATTR_MODE | abi.FATTR_UID | abi.FATTR_GID | abi.FATTR_SIZE |
+            abi.FATTR_ATIME | abi.FATTR_MTIME;
+        in.mode = 0o600;
+        in.uid = 2000;
+        in.gid = 2001;
+        in.size = 3;
+        in.atime = 10;
+        in.atimensec = 500_000_000;
+        in.mtime = 12;
+        in.mtimensec = 250_000_000;
+
+        var reply = try setattrOnce(&fs, allocator, 600, f.id, in);
+        defer reply.deinit(allocator);
+        const out = try expectAttrOut(&reply, 600);
+        const attr = out.attr;
+        try std.testing.expectEqual(@as(u32, 0o100600), attr.mode);
+        try std.testing.expectEqual(@as(u32, 2000), attr.uid);
+        try std.testing.expectEqual(@as(u32, 2001), attr.gid);
+        try std.testing.expectEqual(@as(u64, 3), attr.size);
+        try std.testing.expectEqual(@as(u64, 10), attr.atime);
+        try std.testing.expectEqual(@as(u32, 500_000_000), attr.atimensec);
+        try std.testing.expectEqual(@as(u64, 12), attr.mtime);
+        try std.testing.expectEqual(@as(u32, 250_000_000), attr.mtimensec);
+    }
+
+    // ATIME only preserves the prior mtime.
+    {
+        var in: abi.SetattrIn = std.mem.zeroes(abi.SetattrIn);
+        in.valid = abi.FATTR_ATIME;
+        in.atime = 7;
+        in.atimensec = 0;
+
+        var reply = try setattrOnce(&fs, allocator, 601, f.id, in);
+        defer reply.deinit(allocator);
+        const out = try expectAttrOut(&reply, 601);
+        try std.testing.expectEqual(@as(u64, 7), out.attr.atime);
+        try std.testing.expectEqual(@as(u32, 0), out.attr.atimensec);
+        try std.testing.expectEqual(@as(u64, 12), out.attr.mtime);
+        try std.testing.expectEqual(@as(u32, 250_000_000), out.attr.mtimensec);
+    }
+
+    // ATIME_NOW | MTIME_NOW sets both to the current real time.
+    {
+        var in: abi.SetattrIn = std.mem.zeroes(abi.SetattrIn);
+        in.valid = abi.FATTR_ATIME_NOW | abi.FATTR_MTIME_NOW;
+
+        var reply = try setattrOnce(&fs, allocator, 602, f.id, in);
+        defer reply.deinit(allocator);
+        const out = try expectAttrOut(&reply, 602);
+        const attr = out.attr;
+        try std.testing.expect(attr.atime >= 5);
+        try std.testing.expect(attr.mtime >= 5);
+        try std.testing.expectEqual(@as(u64, 3), attr.size);
+        try std.testing.expectEqual(@as(u32, 0o100600), attr.mode);
+        try std.testing.expectEqual(@as(u32, 2000), attr.uid);
+        try std.testing.expectEqual(@as(u32, 2001), attr.gid);
+    }
+
+    // Missing inode -> ENOENT.
+    {
+        var in: abi.SetattrIn = std.mem.zeroes(abi.SetattrIn);
+        in.valid = abi.FATTR_MODE;
+        in.mode = 0o600;
+        var reply = try setattrOnce(&fs, allocator, 603, 999, in);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 603, errors.ENOENT);
+    }
+
+    // Size above maxInt(i64) -> EFBIG.
+    {
+        var in: abi.SetattrIn = std.mem.zeroes(abi.SetattrIn);
+        in.valid = abi.FATTR_SIZE;
+        in.size = @as(u64, std.math.maxInt(i64)) + 1;
+        var reply = try setattrOnce(&fs, allocator, 604, f.id, in);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 604, errors.EFBIG);
+    }
+}
+
+test "fuse attrs: ACCESS and STATFS; xattrs EOPNOTSUPP, unsupported ENOSYS" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    // ACCESS on root with R_OK | X_OK succeeds with an empty payload.
+    {
+        const access_in = abi.AccessIn{ .mask = 0o5, .padding = 0 };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.ACCESS, 700, abi.ROOT_ID),
+            std.mem.asBytes(&access_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 700);
+    }
+
+    // ACCESS on a missing inode -> ENOENT.
+    {
+        const access_in = abi.AccessIn{ .mask = 0o5, .padding = 0 };
+        var reply = try sendOp(
+            &fs,
+            allocator,
+            makeHeader(abi.ACCESS, 701, 999),
+            std.mem.asBytes(&access_in),
+            &[_][]const u8{},
+        );
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 701, errors.ENOENT);
+    }
+
+    // STATFS returns a StatfsOut of 80 bytes.
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.STATFS, 702, abi.ROOT_ID), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 702, 80);
+        const out = readStruct(abi.StatfsOut, replyBody(&reply));
+        try std.testing.expect(out.st.blocks > 0);
+        try std.testing.expect(out.st.bsize >= 512);
+        try std.testing.expect(out.st.frsize >= 512);
+        try std.testing.expectEqual(@as(u32, 255), out.st.namelen);
+        try std.testing.expect(out.st.bavail <= out.st.blocks);
+    }
+
+    // Extended attributes are not supported -> EOPNOTSUPP.
+    const xattr_ops = [_]u32{ abi.SETXATTR, abi.GETXATTR, abi.LISTXATTR, abi.REMOVEXATTR };
+    for (xattr_ops, 0..) |opcode, index| {
+        const unique: u64 = 710 + index;
+        var reply = try sendOp(&fs, allocator, makeHeader(opcode, unique, abi.ROOT_ID), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, unique, errors.EOPNOTSUPP);
+    }
+
+    // Other unsupported operations stay ENOSYS.
+    const unsupported_ops = [_]u32{ abi.IOCTL, abi.FALLOCATE, abi.READDIRPLUS };
+    for (unsupported_ops, 0..) |opcode, index| {
+        const unique: u64 = 720 + index;
+        var reply = try sendOp(&fs, allocator, makeHeader(opcode, unique, abi.ROOT_ID), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, unique, errors.ENOSYS);
     }
 }

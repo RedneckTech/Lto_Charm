@@ -206,6 +206,10 @@ pub const Core = struct {
         return self.staging.usageBytes();
     }
 
+    pub fn statfs(self: *Core) !types.Statfs {
+        return self.staging.statfs();
+    }
+
     pub fn openHandle(self: *Core, inode_id: u64, flags: u32) !u64 {
         const inode = try namespace.getInode(&self.index, inode_id);
         switch (inode.kind) {
@@ -2223,6 +2227,18 @@ test "open handles: Core.open clears stale open_handles rows" {
         try std.testing.expectEqual(true, try count.step());
         try std.testing.expectEqual(@as(i64, 0), count.columnInt64(0));
     }
+}
+
+test "core: statfs delegates and reports writable capacity" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+
+    const st = try env.core.statfs();
+    try std.testing.expect(st.blocks > 0);
+    try std.testing.expect(st.bsize >= 512);
+    try std.testing.expect(st.frsize >= 512);
+    try std.testing.expect(st.namelen > 0);
+    try std.testing.expect(st.bavail <= st.blocks);
 }
 
 fn testVersionExtentCount(core: *Core, version_id: u64) !i64 {

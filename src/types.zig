@@ -5,6 +5,17 @@ pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_SYMLINK_BYTES: usize = 4096;
 pub const PERM_MASK: u16 = 0o7777;
 
+pub const Statfs = struct {
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    bsize: u32,
+    namelen: u32,
+    frsize: u32,
+};
+
 pub const Inode = struct {
     id: u64,
     generation: u32,
