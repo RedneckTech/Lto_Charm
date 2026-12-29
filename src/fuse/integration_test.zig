@@ -153,6 +153,10 @@ const MountedEnv = struct {
 
         self.server = try Server.init(alloc, &self.fs, &self.mount, 4);
         self.server_active = true;
+        errdefer {
+            self.server.deinit();
+            self.server_active = false;
+        }
 
         self.serve_thread = try std.Thread.spawn(
             .{},
@@ -341,6 +345,32 @@ fn readToEnd(fd: linux.fd_t, buf: []u8) !usize {
         }
     }
     return done;
+}
+
+/// Reads one byte from `fd`, failing instead of blocking forever if the peer
+/// exits without writing or the timeout elapses.
+fn readByteWithTimeout(fd: linux.fd_t, timeout_ms: i32) !u8 {
+    while (true) {
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        const rc = linux.poll(&pfd, pfd.len, timeout_ms);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.PollFailed,
+        }
+        if (rc == 0) return error.PipeReadTimeout;
+
+        var byte: [1]u8 = undefined;
+        const rrc = linux.read(fd, &byte, 1);
+        switch (linux.errno(rrc)) {
+            .SUCCESS => {
+                if (rrc == 0) return error.UnexpectedEof;
+                return byte[0];
+            },
+            .INTR => continue,
+            else => return error.ReadFailed,
+        }
+    }
 }
 
 fn seekFd(fd: linux.fd_t, offset: i64, whence: u32) !u64 {
@@ -756,39 +786,41 @@ test "fuse integration: mmap shared read/write and msync round-trip" {
     defer alloc.free(pattern);
     for (pattern, 0..) |*b, i| b.* = @intCast((i * 13 + 5) & 0xff);
 
-    const fd = try openPath(path, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .EXCL = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    try writeAllFd(fd, pattern);
-    try std.testing.expectEqual(@as(u64, 0), try seekFd(fd, 0, linux.SEEK.SET));
+    {
+        const fd = try openPath(path, .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+        }, 0o644);
+        defer closeFd(fd);
+        try writeAllFd(fd, pattern);
+        try std.testing.expectEqual(@as(u64, 0), try seekFd(fd, 0, linux.SEEK.SET));
 
-    const map = try mapFd(
-        fd,
-        len,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .SHARED },
-    );
-    var mapped = true;
-    defer if (mapped) {
-        _ = linux.munmap(map, len);
-    };
+        const map = try mapFd(
+            fd,
+            len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .SHARED },
+        );
+        var mapped = true;
+        defer if (mapped) {
+            _ = linux.munmap(map, len);
+        };
 
-    try std.testing.expectEqualSlices(u8, pattern, map[0..len]);
+        try std.testing.expectEqualSlices(u8, pattern, map[0..len]);
 
-    map[0] = 0xAA;
-    map[4096] = 0xBB;
-    map[len - 1] = 0xCC;
-    pattern[0] = 0xAA;
-    pattern[4096] = 0xBB;
-    pattern[len - 1] = 0xCC;
+        map[0] = 0xAA;
+        map[4096] = 0xBB;
+        map[len - 1] = 0xCC;
+        pattern[0] = 0xAA;
+        pattern[4096] = 0xBB;
+        pattern[len - 1] = 0xCC;
 
-    try expectOk(linux.msync(map, len, MS_SYNC));
-    try expectOk(linux.munmap(map, len));
-    mapped = false;
-    closeFd(fd);
+        try expectOk(linux.msync(map, len, MS_SYNC));
+        try expectOk(linux.munmap(map, len));
+        mapped = false;
+    }
 
     // Read file via read() verifies modified bytes
     const check = try alloc.alloc(u8, len);
@@ -1029,13 +1061,18 @@ fn exerciseAdvisoryLocks(env: *MountedEnv) !void {
     const read_end = pipe_fds[0];
     const write_end = pipe_fds[1];
     defer closeFd(read_end);
-    defer closeFd(write_end);
 
     const fork_rc = linux.fork();
-    if (linux.errno(fork_rc) != .SUCCESS) return error.ForkFailed;
+    if (linux.errno(fork_rc) != .SUCCESS) {
+        closeFd(write_end);
+        return error.ForkFailed;
+    }
     if (fork_rc == 0) {
         childLockProcess(lock_path.ptr, write_end);
     }
+    // Parent drops its copy of the write end so a child exit produces EOF
+    // instead of leaving a blocking read stuck forever.
+    closeFd(write_end);
     const child_pid: linux.pid_t = @intCast(fork_rc);
 
     var child_reaped = false;
@@ -1051,17 +1088,14 @@ fn exerciseAdvisoryLocks(env: *MountedEnv) !void {
 
     // Child: nonblocking F_SETLK conflicts with EAGAIN, then sends 't' and
     // blocks in F_SETLKW.
-    var byte: [1]u8 = undefined;
-    try readExact(read_end, &byte);
-    try std.testing.expectEqual(@as(u8, 't'), byte[0]);
+    try std.testing.expectEqual(@as(u8, 't'), try readByteWithTimeout(read_end, 5_000));
 
     // Unlock parent lock; child's F_SETLKW acquires and sends 'd'.
     try std.testing.expectEqual(
         linux.E.SUCCESS,
         fcntlLock(parent_fd, linux.F.SETLK, F_UNLCK, 0, 10),
     );
-    try readExact(read_end, &byte);
-    try std.testing.expectEqual(@as(u8, 'd'), byte[0]);
+    try std.testing.expectEqual(@as(u8, 'd'), try readByteWithTimeout(read_end, 5_000));
 
     while (true) {
         const wrc = linux.wait4(child_pid, &child_status, 0, null);
