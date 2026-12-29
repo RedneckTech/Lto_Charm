@@ -61,7 +61,21 @@ pub const Fs = struct {
         }
 
         return switch (header.opcode) {
+            abi.LOOKUP => self.handleLookup(allocator, header, body),
             abi.GETATTR => self.handleGetattr(allocator, header, body),
+            abi.READLINK => self.handleReadlink(allocator, header, body),
+            abi.SYMLINK => self.handleSymlink(allocator, header, body),
+            abi.MKNOD => self.handleMknod(allocator, header, body),
+            abi.MKDIR => self.handleMkdir(allocator, header, body),
+            abi.UNLINK => self.handleUnlink(allocator, header, body),
+            abi.RMDIR => self.handleRmdir(allocator, header, body),
+            abi.RENAME => self.handleRename(allocator, header, body),
+            abi.LINK => self.handleLink(allocator, header, body),
+            abi.OPENDIR => self.handleOpendir(allocator, header, body),
+            abi.READDIR => self.handleReaddir(allocator, header, body),
+            abi.RELEASEDIR => self.handleReleasedir(allocator, header),
+            abi.FSYNCDIR => self.handleFsyncdir(allocator, header, body),
+            abi.RENAME2 => self.handleRename2(allocator, header, body),
             abi.FORGET, abi.BATCH_FORGET => .{},
             abi.DESTROY => self.handleDestroy(allocator, header),
             else => errorReply(allocator, header.unique, errors.ENOSYS),
@@ -112,12 +126,332 @@ pub const Fs = struct {
         return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
     }
 
+    fn nowNs(self: *Fs) i64 {
+        return @intCast(std.Io.Clock.real.now(self.core.io).nanoseconds);
+    }
+
+    fn lookupInode(self: *Fs, parent_id: u64, name: []const u8) !types.Inode {
+        const child_id = try self.core.lookup(parent_id, name);
+        return self.core.getattr(child_id);
+    }
+
+    fn linkInode(self: *Fs, parent_id: u64, name: []const u8, target_id: u64, now_ns: i64) !types.Inode {
+        try self.core.link(parent_id, name, target_id, now_ns);
+        return self.core.getattr(target_id);
+    }
+
+    fn renameChecked(
+        self: *Fs,
+        old_parent: u64,
+        old_name: []const u8,
+        new_parent: u64,
+        new_name: []const u8,
+        no_replace: bool,
+        now_ns: i64,
+    ) !void {
+        if (no_replace) {
+            if (self.core.lookup(new_parent, new_name)) |_| {
+                return error.AlreadyExists;
+            } else |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            }
+        }
+        return self.core.rename(old_parent, old_name, new_parent, new_name, now_ns);
+    }
+
+    fn handleLookup(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        const name = parseName(body) orelse return errorReply(allocator, header.unique, errors.EINVAL);
+
+        self.lockCore();
+        const result = self.lookupInode(header.nodeid, name);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = entryOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleMknod(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.MknodIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const mknod = readStruct(abi.MknodIn, body[0..@sizeOf(abi.MknodIn)]);
+        const name = parseName(body[@sizeOf(abi.MknodIn)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const file_type = mknod.mode & abi.S_IFMT;
+        if (file_type != 0 and file_type != abi.S_IFREG) {
+            return errorReply(allocator, header.unique, errors.EOPNOTSUPP);
+        }
+
+        const perms: u16 = @as(u16, @intCast(mknod.mode & 0o7777)) & ~@as(u16, @truncate(mknod.umask));
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.createFile(header.nodeid, name, perms, header.uid, header.gid, now);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = entryOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleMkdir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.MkdirIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const mkdir = readStruct(abi.MkdirIn, body[0..@sizeOf(abi.MkdirIn)]);
+        const name = parseName(body[@sizeOf(abi.MkdirIn)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const perms: u16 = @as(u16, @intCast(mkdir.mode & 0o7777)) & ~@as(u16, @truncate(mkdir.umask));
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.mkdir(header.nodeid, name, perms, header.uid, header.gid, now);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = entryOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleUnlink(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        const name = parseName(body) orelse return errorReply(allocator, header.unique, errors.EINVAL);
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.unlink(header.nodeid, name, now);
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleRmdir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        const name = parseName(body) orelse return errorReply(allocator, header.unique, errors.EINVAL);
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.rmdir(header.nodeid, name, now);
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleRename(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.RenameIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const rename_in = readStruct(abi.RenameIn, body[0..@sizeOf(abi.RenameIn)]);
+        const old_split = splitNul(body[@sizeOf(abi.RenameIn)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const new_split = splitNul(old_split.rest) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.rename(header.nodeid, old_split.text, rename_in.newdir, new_split.text, now);
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleRename2(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.Rename2In)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const rename_in = readStruct(abi.Rename2In, body[0..@sizeOf(abi.Rename2In)]);
+        if (rename_in.flags != 0 and rename_in.flags != abi.RENAME_NOREPLACE) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const old_split = splitNul(body[@sizeOf(abi.Rename2In)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const new_split = splitNul(old_split.rest) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.renameChecked(
+            header.nodeid,
+            old_split.text,
+            rename_in.newdir,
+            new_split.text,
+            rename_in.flags == abi.RENAME_NOREPLACE,
+            now,
+        );
+        self.unlockCore();
+
+        result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleLink(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.LinkIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const link_in = readStruct(abi.LinkIn, body[0..@sizeOf(abi.LinkIn)]);
+        const new_name = parseName(body[@sizeOf(abi.LinkIn)..]) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.linkInode(header.nodeid, new_name, link_in.oldnodeid, now);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = entryOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleSymlink(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        const name_split = splitNul(body) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        const target_split = splitNul(name_split.rest) orelse
+            return errorReply(allocator, header.unique, errors.EINVAL);
+
+        const now = self.nowNs();
+        self.lockCore();
+        const result = self.core.symlink(
+            header.nodeid,
+            name_split.text,
+            target_split.text,
+            header.uid,
+            header.gid,
+            now,
+        );
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        const out = entryOut(inode);
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleReadlink(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        _ = body;
+        self.lockCore();
+        const result = self.core.readlink(allocator, header.nodeid);
+        self.unlockCore();
+
+        const target = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        defer allocator.free(target);
+        return appendReply(allocator, header.unique, 0, target);
+    }
+
+    fn handleOpendir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len != 0 and body.len < @sizeOf(abi.OpenIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+
+        self.lockCore();
+        const result = self.core.getattr(header.nodeid);
+        self.unlockCore();
+
+        const inode = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        if (inode.kind != .dir) {
+            return errorReply(allocator, header.unique, errors.ENOTDIR);
+        }
+        const out = abi.OpenOut{ .fh = 0, .open_flags = 0, .backing_id = 0 };
+        return appendReply(allocator, header.unique, 0, std.mem.asBytes(&out));
+    }
+
+    fn handleReaddir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        if (body.len < @sizeOf(abi.ReadIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        const read_in = readStruct(abi.ReadIn, body[0..@sizeOf(abi.ReadIn)]);
+
+        self.lockCore();
+        const result = self.core.readdir(allocator, header.nodeid);
+        self.unlockCore();
+
+        const entries = result catch |err| return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        defer self.core.freeDirEntries(allocator, entries);
+
+        const start: usize = if (read_in.offset <= @as(u64, entries.len))
+            @intCast(read_in.offset)
+        else
+            entries.len;
+
+        const max_size: usize = @min(@as(usize, read_in.size), abi.MAX_READ);
+        const payload_buf = try allocator.alloc(u8, max_size);
+        defer allocator.free(payload_buf);
+        @memset(payload_buf, 0);
+
+        var used: usize = 0;
+        var index: usize = start;
+        while (index < entries.len) : (index += 1) {
+            const entry = entries[index];
+            const rec_len = std.mem.alignForward(
+                usize,
+                @sizeOf(abi.DirentHeader) + entry.name.len,
+                8,
+            );
+            if (used + rec_len > max_size) break;
+
+            const dirent_header = abi.DirentHeader{
+                .ino = entry.inode_id,
+                .off = @intCast(index + 1),
+                .namelen = @intCast(entry.name.len),
+                .type = dtType(entry.kind),
+            };
+            @memcpy(
+                payload_buf[used .. used + @sizeOf(abi.DirentHeader)],
+                std.mem.asBytes(&dirent_header),
+            );
+            @memcpy(
+                payload_buf[used + @sizeOf(abi.DirentHeader) .. used + @sizeOf(abi.DirentHeader) + entry.name.len],
+                entry.name,
+            );
+            used += rec_len;
+        }
+
+        if (used == 0 and start < entries.len) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        return appendReply(allocator, header.unique, 0, payload_buf[0..used]);
+    }
+
+    fn handleReleasedir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader) !Reply {
+        _ = self;
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
+    fn handleFsyncdir(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
+        _ = self;
+        if (body.len != 0 and body.len < @sizeOf(abi.FsyncIn)) {
+            return errorReply(allocator, header.unique, errors.EINVAL);
+        }
+        return appendReply(allocator, header.unique, 0, &.{});
+    }
+
     fn handleDestroy(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader) !Reply {
         const reply = try appendReply(allocator, header.unique, 0, &.{});
         self.destroyed = true;
         return reply;
     }
 };
+
+const NulSplit = struct {
+    text: []const u8,
+    rest: []const u8,
+};
+
+fn splitNul(bytes: []const u8) ?NulSplit {
+    const index = std.mem.indexOfScalar(u8, bytes, 0) orelse return null;
+    return .{ .text = bytes[0..index], .rest = bytes[index + 1 ..] };
+}
+
+fn parseName(body: []const u8) ?[]const u8 {
+    return (splitNul(body) orelse return null).text;
+}
+
+fn dtType(kind: types.Kind) u32 {
+    return switch (kind) {
+        .file => abi.DT_REG,
+        .dir => abi.DT_DIR,
+        .symlink => abi.DT_LNK,
+    };
+}
 
 fn appendReply(allocator: std.mem.Allocator, unique: u64, err_code: i32, payload: []const u8) !Reply {
     var reply: Reply = .{};
@@ -504,5 +838,633 @@ test "fuse fs: malformed request validation" {
         const out_hdr = readStruct(abi.OutHeader, reply.slice());
         try std.testing.expectEqual(@as(u64, 58), out_hdr.unique);
         try std.testing.expectEqual(@as(i32, -5), out_hdr.@"error");
+    }
+}
+
+fn makeBodyWithNames(buf: []u8, fixed: ?[]const u8, names: []const []const u8) []const u8 {
+    var len: usize = 0;
+    if (fixed) |bytes| {
+        @memcpy(buf[len .. len + bytes.len], bytes);
+        len += bytes.len;
+    }
+    for (names) |name| {
+        @memcpy(buf[len .. len + name.len], name);
+        len += name.len;
+        buf[len] = 0;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+fn sendOp(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    header: abi.InHeader,
+    fixed: ?[]const u8,
+    names: []const []const u8,
+) !Reply {
+    var body_buf: [1024]u8 = undefined;
+    const body = makeBodyWithNames(&body_buf, fixed, names);
+    var req_buf: [2048]u8 = undefined;
+    const req = buildRequest(&req_buf, header, body);
+    return fs.handleRaw(allocator, req);
+}
+
+fn replyHeader(reply: *const Reply) abi.OutHeader {
+    return readStruct(abi.OutHeader, reply.slice()[0..@sizeOf(abi.OutHeader)]);
+}
+
+fn replyBody(reply: *const Reply) []const u8 {
+    return reply.slice()[@sizeOf(abi.OutHeader)..];
+}
+
+fn expectReplyError(reply: *const Reply, unique: u64, errno: i32) !void {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader)), reply.slice().len);
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(-errno, hdr.@"error");
+}
+
+fn expectReplyOkEmpty(reply: *const Reply, unique: u64) !void {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader)), reply.slice().len);
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+}
+
+fn expectReplyOkPayload(reply: *const Reply, unique: u64, payload_len: usize) !void {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader) + payload_len), reply.slice().len);
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+}
+
+fn expectEntryOut(reply: *const Reply, unique: u64) !abi.EntryOut {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.EntryOut)), reply.slice().len);
+    const hdr = replyHeader(reply);
+    try std.testing.expectEqual(unique, hdr.unique);
+    try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+    return readStruct(abi.EntryOut, replyBody(reply));
+}
+
+fn expectReplyEntryOk(reply: *const Reply) !void {
+    try std.testing.expectEqual(@as(usize, @sizeOf(abi.OutHeader) + @sizeOf(abi.EntryOut)), reply.slice().len);
+    try std.testing.expectEqual(@as(i32, 0), replyHeader(reply).@"error");
+}
+
+fn expectDirentAt(
+    body: []const u8,
+    pos: usize,
+    expected_ino: u64,
+    expected_off: u64,
+    expected_type: u32,
+    expected_name: []const u8,
+) !usize {
+    const hdr = readStruct(abi.DirentHeader, body[pos .. pos + @sizeOf(abi.DirentHeader)]);
+    try std.testing.expectEqual(expected_ino, hdr.ino);
+    try std.testing.expectEqual(expected_off, hdr.off);
+    try std.testing.expectEqual(@as(u32, @intCast(expected_name.len)), hdr.namelen);
+    try std.testing.expectEqual(expected_type, hdr.type);
+    const name_start = pos + @sizeOf(abi.DirentHeader);
+    const name_end = name_start + @as(usize, hdr.namelen);
+    try std.testing.expectEqualStrings(expected_name, body[name_start..name_end]);
+    const rec_len = std.mem.alignForward(usize, @sizeOf(abi.DirentHeader) + @as(usize, hdr.namelen), 8);
+    for (body[name_end .. pos + rec_len]) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
+    return pos + rec_len;
+}
+
+fn setupMkdir(fs: *Fs, allocator: std.mem.Allocator, parent: u64, name: []const u8, mode: u32) !u64 {
+    const mkdir_in = abi.MkdirIn{ .mode = mode, .umask = 0 };
+    var reply = try sendOp(fs, allocator, makeHeader(abi.MKDIR, 999, parent), std.mem.asBytes(&mkdir_in), &[_][]const u8{name});
+    defer reply.deinit(allocator);
+    try expectReplyEntryOk(&reply);
+    return readStruct(abi.EntryOut, replyBody(&reply)).nodeid;
+}
+
+fn setupMknod(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    parent: u64,
+    name: []const u8,
+    mode: u32,
+    umask: u32,
+) !u64 {
+    const mknod_in = abi.MknodIn{ .mode = mode, .rdev = 0, .umask = umask, .padding = 0 };
+    var reply = try sendOp(fs, allocator, makeHeader(abi.MKNOD, 999, parent), std.mem.asBytes(&mknod_in), &[_][]const u8{name});
+    defer reply.deinit(allocator);
+    try expectReplyEntryOk(&reply);
+    return readStruct(abi.EntryOut, replyBody(&reply)).nodeid;
+}
+
+fn setupSymlink(
+    fs: *Fs,
+    allocator: std.mem.Allocator,
+    parent: u64,
+    name: []const u8,
+    target: []const u8,
+) !u64 {
+    var reply = try sendOp(fs, allocator, makeHeader(abi.SYMLINK, 999, parent), null, &[_][]const u8{ name, target });
+    defer reply.deinit(allocator);
+    try expectReplyEntryOk(&reply);
+    return readStruct(abi.EntryOut, replyBody(&reply)).nodeid;
+}
+
+test "fuse namespace: mkdir, lookup, readdir cookies, rmdir" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    var docs_id: u64 = undefined;
+    {
+        const mkdir_in = abi.MkdirIn{ .mode = 0o750, .umask = 0 };
+        var header = makeHeader(abi.MKDIR, 200, abi.ROOT_ID);
+        header.uid = 1000;
+        header.gid = 1001;
+        var reply = try sendOp(&fs, allocator, header, std.mem.asBytes(&mkdir_in), &[_][]const u8{"docs"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 200);
+        try std.testing.expect(out.nodeid != abi.ROOT_ID);
+        try std.testing.expectEqual(@as(u32, 0o040750), out.attr.mode);
+        try std.testing.expectEqual(@as(u32, 1000), out.attr.uid);
+        try std.testing.expectEqual(@as(u32, 1001), out.attr.gid);
+        try std.testing.expectEqual(@as(u32, 2), out.attr.nlink);
+        docs_id = out.nodeid;
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 201, abi.ROOT_ID), null, &[_][]const u8{"docs"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 201);
+        try std.testing.expectEqual(docs_id, out.nodeid);
+        try std.testing.expectEqual(@as(u32, 0o040750), out.attr.mode);
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 202, abi.ROOT_ID), null, &[_][]const u8{"nope"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 202, errors.ENOENT);
+    }
+
+    // Missing NUL terminator -> EINVAL.
+    {
+        var buf: [256]u8 = undefined;
+        const req = buildRequest(&buf, makeHeader(abi.LOOKUP, 203, abi.ROOT_ID), "docs");
+        var reply = try fs.handleRaw(allocator, req);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 203, errors.EINVAL);
+    }
+
+    const a_id = try setupMkdir(&fs, allocator, docs_id, "a", 0o755);
+    _ = a_id;
+    const b_id = try setupMkdir(&fs, allocator, abi.ROOT_ID, "b", 0o700);
+
+    // READDIR root offset 0 returns sorted "b", "docs" with cookies 1, 2.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 4096,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 207, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 207, 64);
+        const body = replyBody(&reply);
+        const pos1 = try expectDirentAt(body, 0, b_id, 1, abi.DT_DIR, "b");
+        const pos2 = try expectDirentAt(body, pos1, docs_id, 2, abi.DT_DIR, "docs");
+        try std.testing.expectEqual(body.len, pos2);
+    }
+
+    // Offset 1 resumes with only "docs".
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 1,
+            .size = 4096,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 208, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 208, 32);
+        const body = replyBody(&reply);
+        const pos = try expectDirentAt(body, 0, docs_id, 2, abi.DT_DIR, "docs");
+        try std.testing.expectEqual(body.len, pos);
+    }
+
+    // Offset past the end -> empty success (EOF).
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 99,
+            .size = 4096,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 209, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 209, 0);
+    }
+
+    // Buffer too small for the first entry -> EINVAL.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 16,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 210, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 210, errors.EINVAL);
+    }
+
+    // RMDIR non-empty docs -> ENOTEMPTY.
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RMDIR, 211, abi.ROOT_ID), null, &[_][]const u8{"docs"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 211, errors.ENOTEMPTY);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RMDIR, 212, abi.ROOT_ID), null, &[_][]const u8{"b"});
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 212);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 213, abi.ROOT_ID), null, &[_][]const u8{"b"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 213, errors.ENOENT);
+    }
+}
+
+test "fuse namespace: mknod regular only, symlink/readlink, link" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    var file_id: u64 = undefined;
+    {
+        const mknod_in = abi.MknodIn{ .mode = abi.S_IFREG | 0o644, .rdev = 0, .umask = 0o022, .padding = 0 };
+        var header = makeHeader(abi.MKNOD, 300, abi.ROOT_ID);
+        header.uid = 1000;
+        header.gid = 1001;
+        var reply = try sendOp(&fs, allocator, header, std.mem.asBytes(&mknod_in), &[_][]const u8{"f"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 300);
+        try std.testing.expectEqual(@as(u32, 0o100644), out.attr.mode);
+        try std.testing.expectEqual(@as(u32, 1), out.attr.nlink);
+        try std.testing.expectEqual(@as(u32, 1000), out.attr.uid);
+        try std.testing.expectEqual(@as(u32, 1001), out.attr.gid);
+        file_id = out.nodeid;
+    }
+
+    // Non-regular special file type -> EOPNOTSUPP.
+    {
+        const mknod_in = abi.MknodIn{ .mode = 0o010000 | 0o644, .rdev = 0, .umask = 0o022, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.MKNOD, 301, abi.ROOT_ID), std.mem.asBytes(&mknod_in), &[_][]const u8{"fifo"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 301, errors.EOPNOTSUPP);
+    }
+
+    // Existing name -> EEXIST.
+    {
+        const mknod_in = abi.MknodIn{ .mode = abi.S_IFREG | 0o600, .rdev = 0, .umask = 0, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.MKNOD, 302, abi.ROOT_ID), std.mem.asBytes(&mknod_in), &[_][]const u8{"f"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 302, errors.EEXIST);
+    }
+
+    // Truncated MKNOD body -> EINVAL.
+    {
+        var buf: [256]u8 = undefined;
+        const req = buildRequest(&buf, makeHeader(abi.MKNOD, 303, abi.ROOT_ID), "abc");
+        var reply = try fs.handleRaw(allocator, req);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 303, errors.EINVAL);
+    }
+
+    // Lookup under a regular file -> ENOTDIR.
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 304, file_id), null, &[_][]const u8{"x"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 304, errors.ENOTDIR);
+    }
+
+    var sym_id: u64 = undefined;
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.SYMLINK, 305, abi.ROOT_ID), null, &[_][]const u8{ "s", "f" });
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 305);
+        try std.testing.expectEqual(@as(u32, 0o120777), out.attr.mode);
+        try std.testing.expectEqual(@as(u64, 1), out.attr.size);
+        sym_id = out.nodeid;
+    }
+
+    // SYMLINK without the target NUL -> EINVAL.
+    {
+        var buf: [256]u8 = undefined;
+        const req = buildRequest(&buf, makeHeader(abi.SYMLINK, 306, abi.ROOT_ID), "s\x00f");
+        var reply = try fs.handleRaw(allocator, req);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 306, errors.EINVAL);
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READLINK, 307, sym_id), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 307, 1);
+        try std.testing.expectEqualStrings("f", replyBody(&reply));
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READLINK, 308, file_id), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 308, errors.EINVAL);
+    }
+
+    {
+        const link_in = abi.LinkIn{ .oldnodeid = file_id };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LINK, 309, abi.ROOT_ID), std.mem.asBytes(&link_in), &[_][]const u8{"l"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 309);
+        try std.testing.expectEqual(file_id, out.nodeid);
+        try std.testing.expectEqual(@as(u32, 0o100644), out.attr.mode);
+        try std.testing.expectEqual(@as(u32, 2), out.attr.nlink);
+    }
+
+    // OPENDIR on a regular file -> ENOTDIR.
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.OPENDIR, 310, file_id), null, &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 310, errors.ENOTDIR);
+    }
+
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.UNLINK, 311, abi.ROOT_ID), null, &[_][]const u8{"l"});
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 311);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.UNLINK, 312, abi.ROOT_ID), null, &[_][]const u8{"missing"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 312, errors.ENOENT);
+    }
+
+    // UNLINK on a directory -> EISDIR.
+    _ = try setupMkdir(&fs, allocator, abi.ROOT_ID, "d", 0o755);
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.UNLINK, 313, abi.ROOT_ID), null, &[_][]const u8{"d"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 313, errors.EISDIR);
+    }
+}
+
+test "fuse namespace: rename and rename2 semantics" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const a_id = try setupMkdir(&fs, allocator, abi.ROOT_ID, "a", 0o755);
+    const b_id = try setupMkdir(&fs, allocator, abi.ROOT_ID, "b", 0o755);
+    const x_id = try setupMknod(&fs, allocator, a_id, "x", abi.S_IFREG | 0o644, 0);
+
+    // RENAME a/x -> b/y.
+    {
+        const rename_in = abi.RenameIn{ .newdir = b_id };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME, 400, a_id), std.mem.asBytes(&rename_in), &[_][]const u8{ "x", "y" });
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 400);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 401, b_id), null, &[_][]const u8{"y"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 401);
+        try std.testing.expectEqual(x_id, out.nodeid);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 402, a_id), null, &[_][]const u8{"x"});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 402, errors.ENOENT);
+    }
+
+    // RENAME2 with flags 0.
+    const m_id = try setupMknod(&fs, allocator, a_id, "m", abi.S_IFREG | 0o644, 0);
+    {
+        const rename2_in = abi.Rename2In{ .newdir = b_id, .flags = 0, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME2, 403, a_id), std.mem.asBytes(&rename2_in), &[_][]const u8{ "m", "n" });
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 403);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 404, b_id), null, &[_][]const u8{"n"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 404);
+        try std.testing.expectEqual(m_id, out.nodeid);
+    }
+
+    // RENAME2 | RENAME_NOREPLACE onto an existing target -> EEXIST.
+    const p_id = try setupMknod(&fs, allocator, a_id, "p", abi.S_IFREG | 0o644, 0);
+    {
+        const rename2_in = abi.Rename2In{ .newdir = b_id, .flags = abi.RENAME_NOREPLACE, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME2, 405, a_id), std.mem.asBytes(&rename2_in), &[_][]const u8{ "p", "n" });
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 405, errors.EEXIST);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 406, a_id), null, &[_][]const u8{"p"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 406);
+        try std.testing.expectEqual(p_id, out.nodeid);
+    }
+
+    // RENAME2 | RENAME_NOREPLACE to a missing target succeeds.
+    {
+        const rename2_in = abi.Rename2In{ .newdir = b_id, .flags = abi.RENAME_NOREPLACE, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME2, 407, a_id), std.mem.asBytes(&rename2_in), &[_][]const u8{ "p", "q" });
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 407);
+    }
+    {
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.LOOKUP, 408, b_id), null, &[_][]const u8{"q"});
+        defer reply.deinit(allocator);
+        const out = try expectEntryOut(&reply, 408);
+        try std.testing.expectEqual(p_id, out.nodeid);
+    }
+
+    // Unsupported RENAME2 flags -> EINVAL.
+    inline for (.{ abi.RENAME_EXCHANGE, abi.RENAME_WHITEOUT, abi.RENAME_EXCHANGE | abi.RENAME_NOREPLACE, 1 << 7 }) |flags| {
+        const rename2_in = abi.Rename2In{ .newdir = b_id, .flags = flags, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME2, 409, b_id), std.mem.asBytes(&rename2_in), &[_][]const u8{ "y", "z" });
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 409, errors.EINVAL);
+    }
+
+    // Missing source -> ENOENT.
+    {
+        const rename_in = abi.RenameIn{ .newdir = b_id };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RENAME, 410, a_id), std.mem.asBytes(&rename_in), &[_][]const u8{ "nope", "whatever" });
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 410, errors.ENOENT);
+    }
+}
+
+test "fuse namespace: readdir alignment, dirent types, and small-buffer pages" {
+    const allocator = std.testing.allocator;
+    var env = try test_support.TestEnv.init(1000);
+    defer env.deinit();
+    var fs = Fs.init(allocator, &env.core);
+    defer fs.deinit();
+    try sendInit(&fs, allocator, 1, 45);
+
+    const file_id = try setupMknod(&fs, allocator, abi.ROOT_ID, "a", abi.S_IFREG | 0o644, 0);
+    const dir_id = try setupMkdir(&fs, allocator, abi.ROOT_ID, "b", 0o755);
+    const sym_id = try setupSymlink(&fs, allocator, abi.ROOT_ID, "c", "a");
+
+    // OPENDIR on a directory with OpenIn -> zeroed OpenOut.
+    {
+        const open_in = abi.OpenIn{ .flags = 0, .open_flags = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.OPENDIR, 500, abi.ROOT_ID), std.mem.asBytes(&open_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 500, @sizeOf(abi.OpenOut));
+        const out = readStruct(abi.OpenOut, replyBody(&reply));
+        try std.testing.expectEqual(@as(u64, 0), out.fh);
+        try std.testing.expectEqual(@as(u32, 0), out.open_flags);
+        try std.testing.expectEqual(@as(i32, 0), out.backing_id);
+    }
+
+    // Large buffer: aligned records, sorted names, types 8/4/10.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 4096,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 501, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        const hdr = replyHeader(&reply);
+        try std.testing.expectEqual(@as(i32, 0), hdr.@"error");
+        try std.testing.expectEqual(@as(u64, 501), hdr.unique);
+        const body = replyBody(&reply);
+        try std.testing.expectEqual(@as(usize, 0), body.len % 8);
+        var pos: usize = 0;
+        pos = try expectDirentAt(body, pos, file_id, 1, abi.DT_REG, "a");
+        pos = try expectDirentAt(body, pos, dir_id, 2, abi.DT_DIR, "b");
+        pos = try expectDirentAt(body, pos, sym_id, 3, abi.DT_LNK, "c");
+        try std.testing.expectEqual(body.len, pos);
+    }
+
+    // Small buffer (40 bytes) returns exactly the first entry.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 40,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 502, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 502, 32);
+        const body = replyBody(&reply);
+        const pos = try expectDirentAt(body, 0, file_id, 1, abi.DT_REG, "a");
+        try std.testing.expectEqual(body.len, pos);
+    }
+
+    // Continuing with offset=1 returns the second entry.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 1,
+            .size = 40,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 503, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkPayload(&reply, 503, 32);
+        const body = replyBody(&reply);
+        const pos = try expectDirentAt(body, 0, dir_id, 2, abi.DT_DIR, "b");
+        try std.testing.expectEqual(body.len, pos);
+    }
+
+    // Tiny buffer cannot fit the first record -> EINVAL.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 8,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 504, abi.ROOT_ID), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 504, errors.EINVAL);
+    }
+
+    // READDIR on a regular file -> ENOTDIR.
+    {
+        const read_in = abi.ReadIn{
+            .fh = 0,
+            .offset = 0,
+            .size = 4096,
+            .read_flags = 0,
+            .lock_owner = 0,
+            .flags = 0,
+            .padding = 0,
+        };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.READDIR, 505, file_id), std.mem.asBytes(&read_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 505, errors.ENOTDIR);
+    }
+
+    // RELEASEDIR and FSYNCDIR are empty successes.
+    {
+        const release_in = abi.ReleaseIn{ .fh = 0, .flags = 0, .release_flags = 0, .lock_owner = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.RELEASEDIR, 506, abi.ROOT_ID), std.mem.asBytes(&release_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 506);
+    }
+    {
+        const fsync_in = abi.FsyncIn{ .fh = 0, .fsync_flags = 0, .padding = 0 };
+        var reply = try sendOp(&fs, allocator, makeHeader(abi.FSYNCDIR, 507, abi.ROOT_ID), std.mem.asBytes(&fsync_in), &[_][]const u8{});
+        defer reply.deinit(allocator);
+        try expectReplyOkEmpty(&reply, 507);
+    }
+    {
+        var buf: [128]u8 = undefined;
+        const req = buildRequest(&buf, makeHeader(abi.FSYNCDIR, 508, abi.ROOT_ID), &.{ 0, 0, 0, 0 });
+        var reply = try fs.handleRaw(allocator, req);
+        defer reply.deinit(allocator);
+        try expectReplyError(&reply, 508, errors.EINVAL);
     }
 }
