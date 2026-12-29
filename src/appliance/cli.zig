@@ -546,26 +546,25 @@ pub fn sendCommand(
     const buf = try gpa.alloc(u8, max_response_bytes + 1);
     defer gpa.free(buf);
 
+    // The control server closes the connection after writing one response;
+    // read until EOF so multi-line text replies are not truncated at the first
+    // newline.
     var len: usize = 0;
-    var newline_idx: ?usize = null;
-    while (len < buf.len) {
+    while (true) {
+        if (len == buf.len) return error.ResponseTooLarge;
         const rrc = std.os.linux.read(fd, buf.ptr + len, buf.len - len);
         switch (std.os.linux.errno(rrc)) {
             .INTR => continue,
             .SUCCESS => {
                 if (rrc == 0) break;
                 len += rrc;
-                if (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |idx| {
-                    newline_idx = idx;
-                    break;
-                }
+                if (len > max_response_bytes) return error.ResponseTooLarge;
             },
             else => return error.DaemonUnavailable,
         }
     }
 
-    var end = if (newline_idx) |idx| idx else len;
-    if (end > max_response_bytes) return error.ResponseTooLarge;
+    var end = len;
     while (end > 0 and (buf[end - 1] == '\r' or buf[end - 1] == '\n')) end -= 1;
 
     return try gpa.dupe(u8, buf[0..end]);
@@ -1188,12 +1187,27 @@ test "appliance cli: socket commands talk to the control server" {
         try std.testing.expect(std.mem.indexOf(u8, res.stdout, "\"paused\":true") != null);
     }
 
-    // status text reflects paused state.
+    // status text reflects paused state and returns the full multi-line response.
     {
         var res = try run(io, alloc, &.{ "--config", cfg_path, "status" });
         defer res.deinit(alloc);
         try std.testing.expectEqual(@as(u8, 0), res.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, res.stdout, "paused=true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "staging: used_bytes=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "drive:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "capacity:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "slots: 1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "tapes: 1") != null);
+    }
+
+    // tapes text returns the full multi-line response, not just its header.
+    {
+        var res = try run(io, alloc, &.{ "--config", cfg_path, "tapes" });
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "tapes: 1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "barcode=T1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "state=unformatted") != null);
     }
 
     // resume text.
