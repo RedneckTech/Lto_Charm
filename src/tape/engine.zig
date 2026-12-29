@@ -308,6 +308,7 @@ pub const TapeEngine = struct {
             \\FROM versions v
             \\JOIN inodes i ON i.current_version_id = v.id
             \\WHERE v.state = 1 AND i.kind = 1 AND i.nlink > 0
+            \\  AND NOT EXISTS (SELECT 1 FROM open_handles oh WHERE oh.inode_id = i.id)
             \\ORDER BY i.mtime_ns ASC, i.id ASC
         );
         defer stmt.finalize();
@@ -2043,6 +2044,51 @@ test "seal: no usable tape fails cleanly and a write failure keeps staging untou
     try std.testing.expectEqual(types.TapeState.active, after[0].state);
     try std.testing.expectEqual(@as(u64, 2), after[0].next_seq);
     try std.testing.expectEqual(@as(i64, 4_000), after[0].updated_ns);
+}
+
+test "seal: skips inodes with open handles until closed" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    const file = try sealTestWriteFile(&env.core, "a", "abc", 2_000);
+    const vid = file.current_version_id.?;
+    const h = try env.core.openHandle(file.id, 0);
+
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_000, .pressure),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.staged, info.state);
+        try std.testing.expect(info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(vid));
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+
+    try env.core.closeHandle(h, 2_500);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 3_000, .pressure),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.archived, info.state);
+        try std.testing.expect(!info.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
 }
 
 const TestPaths = struct {

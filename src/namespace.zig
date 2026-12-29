@@ -93,6 +93,15 @@ pub fn setStagedCopy(idx: *Index, version_id: u64, staged_copy: bool) !void {
     if (idx.db.changes() != 1) return error.NotFound;
 }
 
+pub fn hasOpenHandles(idx: *Index, inode_id: u64) !bool {
+    var stmt = try idx.db.prepare(
+        "SELECT 1 FROM open_handles WHERE inode_id = ?1 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    return try stmt.step();
+}
+
 pub fn getInode(idx: *Index, inode_id: u64) !types.Inode {
     var stmt = try idx.db.prepare(
         \\SELECT id, generation, kind, mode, uid, gid, nlink, size,
@@ -711,9 +720,43 @@ pub fn readlink(
     return try allocator.dupe(u8, stmt.columnBlob(1));
 }
 
+/// Marks every version of an unlinked inode dead and removes the inode row.
+/// Requires the inode to have no remaining links. Returns the inode's current
+/// version id so the caller can remove its staging blob after commit.
+pub fn finalizeUnlinkedInode(idx: *Index, inode_id: u64, now_ns: i64) !?u64 {
+    _ = now_ns;
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+
+    const inode = try getInode(idx, inode_id);
+    if (inode.nlink != 0) return error.InvalidState;
+
+    {
+        var mark_dead = try idx.db.prepare(
+            "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
+        );
+        defer mark_dead.finalize();
+        try mark_dead.bindInt64(1, try toSqlId(inode_id));
+        try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
+        if (try mark_dead.step()) return error.Sqlite;
+    }
+    {
+        var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
+        defer delete_inode.finalize();
+        try delete_inode.bindInt64(1, try toSqlId(inode_id));
+        if (try delete_inode.step()) return error.Sqlite;
+        if (idx.db.changes() != 1) return error.NotFound;
+    }
+
+    try idx.db.commit();
+    return inode.current_version_id;
+}
+
 /// Removes a non-directory entry from `parent_id`. Returns the id of the
 /// version whose state became dead when the last link was removed; the caller
-/// removes its staging blob after the transaction commits.
+/// removes its staging blob after the transaction commits. When the last link
+/// is removed while open handles exist, the inode is kept with `nlink = 0`
+/// and `null` is returned; the last close finalizes it.
 pub fn unlink(
     idx: *Index,
     parent_id: u64,
@@ -755,22 +798,33 @@ pub fn unlink(
 
     var dead_version_id: ?u64 = null;
     if (child.nlink <= 1) {
-        dead_version_id = child.current_version_id;
-        {
-            var mark_dead = try idx.db.prepare(
-                "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
+        if (try hasOpenHandles(idx, child_id)) {
+            var update_child = try idx.db.prepare(
+                "UPDATE inodes SET nlink = 0, ctime_ns = ?2 WHERE id = ?1",
             );
-            defer mark_dead.finalize();
-            try mark_dead.bindInt64(1, try toSqlId(child_id));
-            try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
-            if (try mark_dead.step()) return error.Sqlite;
-        }
-        {
-            var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
-            defer delete_inode.finalize();
-            try delete_inode.bindInt64(1, try toSqlId(child_id));
-            if (try delete_inode.step()) return error.Sqlite;
+            defer update_child.finalize();
+            try update_child.bindInt64(1, try toSqlId(child_id));
+            try update_child.bindInt64(2, now_ns);
+            if (try update_child.step()) return error.Sqlite;
             if (idx.db.changes() != 1) return error.NotFound;
+        } else {
+            dead_version_id = child.current_version_id;
+            {
+                var mark_dead = try idx.db.prepare(
+                    "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
+                );
+                defer mark_dead.finalize();
+                try mark_dead.bindInt64(1, try toSqlId(child_id));
+                try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
+                if (try mark_dead.step()) return error.Sqlite;
+            }
+            {
+                var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
+                defer delete_inode.finalize();
+                try delete_inode.bindInt64(1, try toSqlId(child_id));
+                if (try delete_inode.step()) return error.Sqlite;
+                if (idx.db.changes() != 1) return error.NotFound;
+            }
         }
     } else {
         var update_child = try idx.db.prepare(
@@ -925,22 +979,33 @@ pub fn rename(
                 if (idx.db.changes() != 1) return error.NotFound;
             }
         } else if (target_inode.nlink <= 1) {
-            dead_version_id = target_inode.current_version_id;
-            {
-                var mark_dead = try idx.db.prepare(
-                    "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
+            if (try hasOpenHandles(idx, tid)) {
+                var update_target = try idx.db.prepare(
+                    "UPDATE inodes SET nlink = 0, ctime_ns = ?2 WHERE id = ?1",
                 );
-                defer mark_dead.finalize();
-                try mark_dead.bindInt64(1, try toSqlId(tid));
-                try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
-                if (try mark_dead.step()) return error.Sqlite;
-            }
-            {
-                var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
-                defer delete_inode.finalize();
-                try delete_inode.bindInt64(1, try toSqlId(tid));
-                if (try delete_inode.step()) return error.Sqlite;
+                defer update_target.finalize();
+                try update_target.bindInt64(1, try toSqlId(tid));
+                try update_target.bindInt64(2, now_ns);
+                if (try update_target.step()) return error.Sqlite;
                 if (idx.db.changes() != 1) return error.NotFound;
+            } else {
+                dead_version_id = target_inode.current_version_id;
+                {
+                    var mark_dead = try idx.db.prepare(
+                        "UPDATE versions SET state = ?2, staged_copy = 0 WHERE inode_id = ?1",
+                    );
+                    defer mark_dead.finalize();
+                    try mark_dead.bindInt64(1, try toSqlId(tid));
+                    try mark_dead.bindInt64(2, @intCast(@backingInt(types.VersionState.dead)));
+                    if (try mark_dead.step()) return error.Sqlite;
+                }
+                {
+                    var delete_inode = try idx.db.prepare("DELETE FROM inodes WHERE id = ?1");
+                    defer delete_inode.finalize();
+                    try delete_inode.bindInt64(1, try toSqlId(tid));
+                    if (try delete_inode.step()) return error.Sqlite;
+                    if (idx.db.changes() != 1) return error.NotFound;
+                }
             }
         } else {
             var update_target = try idx.db.prepare(

@@ -95,6 +95,9 @@ pub const Core = struct {
         });
         errdefer index.close();
 
+        // Handles from a previous process cannot outlive it.
+        try index.db.exec("DELETE FROM open_handles");
+
         var staging = try Staging.init(io, options.staging_root);
         errdefer staging.deinit();
 
@@ -201,6 +204,95 @@ pub const Core = struct {
 
     pub fn stagingUsageBytes(self: *Core) !u64 {
         return self.staging.usageBytes();
+    }
+
+    pub fn openHandle(self: *Core, inode_id: u64, flags: u32) !u64 {
+        const inode = try namespace.getInode(&self.index, inode_id);
+        switch (inode.kind) {
+            .file => {},
+            .dir => return error.IsDir,
+            .symlink => return error.NotFile,
+        }
+        var stmt = try self.index.db.prepare(
+            "INSERT INTO open_handles (inode_id, flags) VALUES (?1, ?2)",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(inode_id));
+        try stmt.bindInt64(2, @intCast(flags));
+        if (try stmt.step()) return error.Sqlite;
+        const rowid = self.index.db.lastInsertRowid();
+        if (rowid <= 0) return error.Sqlite;
+        return @intCast(rowid);
+    }
+
+    pub fn getHandle(self: *Core, handle_id: u64) !HandleInfo {
+        const id = std.math.cast(i64, handle_id) orelse return error.NotFound;
+        var stmt = try self.index.db.prepare(
+            "SELECT id, inode_id, flags FROM open_handles WHERE id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, id);
+        if (!try stmt.step()) return error.NotFound;
+        return .{
+            .id = @intCast(stmt.columnInt64(0)),
+            .inode_id = @intCast(stmt.columnInt64(1)),
+            .flags = @intCast(stmt.columnInt64(2)),
+        };
+    }
+
+    pub fn closeHandle(self: *Core, handle_id: u64, now_ns: i64) !void {
+        const handle = try self.getHandle(handle_id);
+        {
+            try self.index.db.begin();
+            errdefer self.index.db.rollback();
+            var stmt = try self.index.db.prepare("DELETE FROM open_handles WHERE id = ?1");
+            defer stmt.finalize();
+            try stmt.bindInt64(1, @intCast(handle.id));
+            if (try stmt.step()) return error.Sqlite;
+            if (self.index.db.changes() != 1) return error.NotFound;
+            try self.index.db.commit();
+        }
+        // The handle row deletion stays committed even if a later cleanup step
+        // fails; stale rows are cleared on the next Core.open.
+
+        const remaining: i64 = blk: {
+            var stmt = try self.index.db.prepare(
+                "SELECT COUNT(*) FROM open_handles WHERE inode_id = ?1",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt64(1, @intCast(handle.inode_id));
+            if (!try stmt.step()) return error.Sqlite;
+            break :blk stmt.columnInt64(0);
+        };
+        if (remaining > 0) return;
+
+        const inode = namespace.getInode(&self.index, handle.inode_id) catch |err| switch (err) {
+            error.NotFound => return,
+            else => return err,
+        };
+
+        if (inode.nlink == 0) {
+            const dead_version_id = try namespace.finalizeUnlinkedInode(
+                &self.index,
+                handle.inode_id,
+                now_ns,
+            );
+            if (dead_version_id) |version_id| try self.staging.remove(version_id);
+            return;
+        }
+
+        if (inode.kind == .file) {
+            if (inode.current_version_id) |version_id| {
+                const version = try namespace.getVersionInfo(&self.index, version_id);
+                if (version.state == .archived and version.staged_copy) {
+                    try self.index.db.begin();
+                    errdefer self.index.db.rollback();
+                    try namespace.setStagedCopy(&self.index, version_id, false);
+                    try self.index.db.commit();
+                    try self.staging.remove(version_id);
+                }
+            }
+        }
     }
 
     pub fn getattr(self: *Core, inode_id: u64) !Inode {
@@ -447,6 +539,8 @@ pub const Core = struct {
         return namespace.utimens(&self.index, inode_id, atime_ns, mtime_ns, now_ns);
     }
 };
+
+pub const HandleInfo = struct { id: u64, inode_id: u64, flags: u32 };
 
 test "core: root inode metadata and dot lookups" {
     var env = try TestEnv.init(1_000);
@@ -1942,6 +2036,192 @@ test "core: reopen recovers tapes left in reclaiming state to needs_reclaim" {
         try std.testing.expectEqual(tape_types.TapeState.needs_reclaim, infos[0].state);
         try std.testing.expectEqual(@as(?u32, 1), infos[0].slot);
         try std.testing.expectEqual(@as(i64, 2_000), infos[0].updated_ns);
+    }
+}
+
+test "open handles: unlink defers deletion until the last close" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const f = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "data", 1_200);
+    const vid = f.current_version_id.?;
+
+    const h1 = try env.core.openHandle(f.id, 0o2);
+    const h2 = try env.core.openHandle(f.id, 0o2);
+    const info1 = try env.core.getHandle(h1);
+    try std.testing.expectEqual(h1, info1.id);
+    try std.testing.expectEqual(f.id, info1.inode_id);
+    try std.testing.expectEqual(@as(u32, 0o2), info1.flags);
+    const info2 = try env.core.getHandle(h2);
+    try std.testing.expectEqual(h2, info2.id);
+    try std.testing.expectEqual(f.id, info2.inode_id);
+    try std.testing.expectEqual(@as(u32, 0o2), info2.flags);
+    try std.testing.expectError(error.NotFound, env.core.getHandle(999));
+
+    const dir = try env.core.mkdir(ROOT_ID, "d", 0o755, 1000, 1001, 1_100);
+    const sym = try env.core.symlink(ROOT_ID, "s", "a", 1000, 1001, 1_100);
+    try std.testing.expectError(error.IsDir, env.core.openHandle(dir.id, 0));
+    try std.testing.expectError(error.NotFile, env.core.openHandle(sym.id, 0));
+    try std.testing.expectError(error.NotFound, env.core.openHandle(999, 0));
+
+    try env.core.unlink(ROOT_ID, "a", 1_300);
+    try std.testing.expectError(error.NotFound, env.core.lookup(ROOT_ID, "a"));
+    const attr = try env.core.getattr(f.id);
+    try std.testing.expectEqual(@as(u32, 0), attr.nlink);
+    try std.testing.expectEqual(@as(i64, 1_300), attr.ctime_ns);
+
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try env.core.readFile(f.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("data", buf[0..4]);
+    try std.testing.expectEqual(@as(u64, 4), try env.core.staging.size(vid));
+    try std.testing.expectEqual(
+        VersionState.staged,
+        (try namespace.getVersionInfo(&env.core.index, vid)).state,
+    );
+
+    try env.core.closeHandle(h1, 1_500);
+    _ = try env.core.getattr(f.id);
+    try env.core.closeHandle(h2, 1_600);
+    try std.testing.expectError(error.NotFound, env.core.getattr(f.id));
+
+    {
+        var stmt = try env.core.index.db.prepare(
+            "SELECT COUNT(*) FROM versions WHERE state = 3 AND staged_copy = 0 AND inode_id IS NULL",
+        );
+        defer stmt.finalize();
+        try std.testing.expectEqual(true, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+    try std.testing.expectError(error.NotFound, env.core.closeHandle(h1, 1_700));
+}
+
+test "open handles: rename over an open target keeps old data until close" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    const src = try env.core.createFile(ROOT_ID, "new", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(src.id, 0, "new", 1_200);
+    const dst = try env.core.createFile(ROOT_ID, "old", 0o644, 1000, 1001, 1_100);
+    _ = try env.core.writeFile(dst.id, 0, "old", 1_200);
+    const old_vid = dst.current_version_id.?;
+    const h = try env.core.openHandle(dst.id, 0o2);
+
+    try env.core.rename(ROOT_ID, "new", ROOT_ID, "old", 1_300);
+    try std.testing.expectEqual(src.id, try env.core.lookup(ROOT_ID, "old"));
+    const old_attr = try env.core.getattr(dst.id);
+    try std.testing.expectEqual(@as(u32, 0), old_attr.nlink);
+    try std.testing.expectEqual(@as(i64, 1_300), old_attr.ctime_ns);
+
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(dst.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("old", buf[0..3]);
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(old_vid));
+
+    try env.core.closeHandle(h, 1_500);
+    try std.testing.expectError(error.NotFound, env.core.getattr(dst.id));
+    {
+        var stmt = try env.core.index.db.prepare(
+            "SELECT state, inode_id FROM versions WHERE id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(old_vid));
+        try std.testing.expectEqual(true, try stmt.step());
+        try std.testing.expectEqual(
+            @as(i64, @intCast(@backingInt(VersionState.dead))),
+            stmt.columnInt64(0),
+        );
+        try std.testing.expect(stmt.columnIsNull(1));
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(old_vid));
+    try std.testing.expectEqual(@as(usize, 3), try env.core.readFile(src.id, 0, &buf, 1_600));
+    try std.testing.expectEqualStrings("new", buf[0..3]);
+}
+
+test "open handles: last close evicts clean recall but keeps dirty staging" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 100_000, .{});
+    defer env.deinit();
+    try env.core.initializeTape("T1", 1_000);
+
+    const f = try env.core.createFile(ROOT_ID, "hello", 0o644, 1000, 1000, 1_100);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_100);
+    const vid = f.current_version_id.?;
+    _ = try env.core.requestJob(.seal_pressure, null, 2_000);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(2_000, 10));
+    {
+        const sealed = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.archived, sealed.state);
+        try std.testing.expect(!sealed.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    const h = try env.core.openHandle(f.id, 0);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 3_000));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    {
+        const recalled = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.archived, recalled.state);
+        try std.testing.expect(recalled.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+
+    try env.core.closeHandle(h, 3_100);
+    {
+        const evicted = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(VersionState.archived, evicted.state);
+        try std.testing.expect(!evicted.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.stagingUsageBytes());
+
+    const d = try env.core.createFile(ROOT_ID, "dirty", 0o644, 1000, 1000, 4_000);
+    _ = try env.core.writeFile(d.id, 0, "x", 4_000);
+    const dvid = d.current_version_id.?;
+    const dh = try env.core.openHandle(d.id, 0);
+    try env.core.closeHandle(dh, 4_100);
+    {
+        const dirty = try namespace.getVersionInfo(&env.core.index, dvid);
+        try std.testing.expectEqual(VersionState.staged, dirty.state);
+        try std.testing.expect(dirty.staged_copy);
+    }
+    try std.testing.expectEqual(@as(u64, 1), try env.core.staging.size(dvid));
+}
+
+test "open handles: Core.open clears stale open_handles rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+
+    {
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+        });
+        defer core.close();
+        try core.index.db.exec("INSERT INTO open_handles (inode_id, flags) SELECT 1, 0");
+        var count = try core.index.db.prepare("SELECT COUNT(*) FROM open_handles");
+        defer count.finalize();
+        try std.testing.expectEqual(true, try count.step());
+        try std.testing.expectEqual(@as(i64, 1), count.columnInt64(0));
+    }
+    {
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000,
+        });
+        defer core.close();
+        var count = try core.index.db.prepare("SELECT COUNT(*) FROM open_handles");
+        defer count.finalize();
+        try std.testing.expectEqual(true, try count.step());
+        try std.testing.expectEqual(@as(i64, 0), count.columnInt64(0));
     }
 }
 
