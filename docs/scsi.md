@@ -127,8 +127,9 @@ Both operations re-inventory first to refresh the storage map and presence state
 
 - `importCartridge(slot)` (I/O element → storage slot):
   - `slot == 0` or `slot > slots.len` → `InvalidSlot`;
+  - type-3 read failure → `ReadFailed`; missing type-3 element → `NoMailSlot`;
+    type-3 element not full → `MailSlotEmpty`;
   - storage slot already present → `SlotOccupied`;
-  - missing type-3 element → `NoMailSlot`; type-3 element not full → `MailSlotEmpty`;
   - `MOVE MEDIUM(io_address → storage_addresses[slot-1])` failure/check condition/non-GOOD status → `MoveFailed`;
   - success moves the cartridge (and its barcode) from the I/O element into the storage slot; a subsequent `inventory` reports it present at that slot.
 - `exportCartridge(slot)` (storage slot → I/O element):

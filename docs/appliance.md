@@ -242,9 +242,12 @@ errors (mount/backend/Core failure) exit `1`; a clean signal shutdown exits
 
 `ltocharm pause` sets the runtime paused flag (reported in status and logged);
 the maintenance loop skips periodic maintenance while paused, so staged data
-is not sealed by the timer. `ltocharm resume` clears it; the next interval
-passes runs maintenance. Pause does not disable explicit `seal`/`reclaim`
-commands or FUSE requests.
+is not sealed by the timer. `ltocharm resume` clears it; the next loop
+iteration checks elapsed time against the last maintenance timestamp, which
+is not advanced while paused, so if the interval already elapsed during the
+pause, maintenance runs on the first post-resume loop tick (within the 100 ms
+control-socket poll) rather than waiting a fresh interval. Pause does not
+disable explicit `seal`/`reclaim` commands or FUSE requests.
 
 On stop (signal or the in-process test stop flag), the loop logs
 `daemon_stop`; the serve guard unmounts FUSE, joins the server thread, and
@@ -309,9 +312,14 @@ Framing and formats:
   whitespace is trimmed. An empty line or a line longer than 1024 bytes is an
   error (`invalid arguments` / `request too long`).
 - An optional final token `json` or `text` selects the response format;
-  default is `text`. All responses are a single line terminated by `\n`.
+  default is `text`. The server writes the complete reply followed by one
+  terminating `\n`, then closes the connection after each response. Text
+  replies may span multiple lines: `status`, `inventory`, and `tapes` embed
+  `\n` between lines, while single-line text commands such as `ping` return
+  one line. JSON replies are always one single-line object. Clients read the
+  full reply until EOF (the CLI does so with a 1 MiB cap).
 - Text success is plain text that never starts with `error: `; text errors
-  are exactly `error: <message>`. JSON success is a single-line object with
+  are one line `error: <message>`. JSON success is a single-line object with
   `"ok":true`; JSON errors are `{"ok":false,"error":"<message>"}`.
 - Error messages map common errors to prose (`tape not found`, `tape missing`,
   `tape unavailable`, `no usable tape`, `no tape backend`, `job failed`,
@@ -378,7 +386,9 @@ newlines.) Details:
   `jobs.pending`/`running` are counts. `errors` lists up to 10 failed jobs
   (newest first) with their `last_error` and `updated_ns`.
 
-`status` text is line-oriented (no trailing newline):
+`status` text is line-oriented: the renderer joins its lines with `\n` and has
+no trailing newline, and the control server appends the terminating `\n` on
+the socket:
 
 ```text
 daemon: ok paused=<bool> uptime_seconds=<n> maintenance_interval_ms=<n>
@@ -414,9 +424,9 @@ commands (usage is printed to stderr).
 
 | Command | Behavior |
 |---|---|
-| `status` | Control socket `status`; full status (text/JSON). |
-| `inventory` | Control socket `inventory`; slots. |
-| `tapes` | Control socket `tapes`; catalog. |
+| `status` | Control socket `status`; full multi-line status text (or single-line JSON). |
+| `inventory` | Control socket `inventory`; full multi-line slot listing (or JSON). |
+| `tapes` | Control socket `tapes`; full multi-line tape catalog (or JSON). |
 | `tape init <barcode>` | Control socket `tape-init <barcode>`; initializes/erases the cartridge and writes a new header. |
 | `tape erase <barcode>` | Accepted as an alias of `tape init` and sends `tape-init` (there is no separate erase-only protocol command; `Core.initializeTape` erases then writes a fresh header). |
 | `import <slot>` | Control socket `import <slot>`; SCSI mail-slot import. |
@@ -429,13 +439,15 @@ commands (usage is printed to stderr).
 | `config shares <nfs\|samba>` | Offline: print the rendered share fragment; JSON `{"ok":true,"format":"...","content":"..."}` with escaped content. |
 | `help` | Print usage. |
 
-In text mode the CLI prints the daemon response and converts a response
-starting with `error: ` to stderr with exit 1. In `--json` mode it prints the
-daemon's JSON line to stdout and exits 1 when it contains `"ok":false`.
-Connection failures (missing socket, daemon down, response > 1 MiB) report
-`error: daemon unavailable: ...` or `error: ResponseTooLarge` on stderr with
-exit 1. Config load errors are reported as `config error...` with exit 1.
-Offline config commands never contact the daemon.
+The CLI reads the daemon's reply until EOF (capped at 1 MiB), so text
+`status`, `inventory`, and `tapes` print the complete multi-line response
+followed by a newline. In text mode the CLI converts a response starting with
+`error: ` to stderr with exit 1. In `--json` mode it prints the daemon's
+single-line JSON response to stdout and exits 1 when it contains
+`"ok":false`. Connection failures (missing socket, daemon down, response > 1
+MiB) report `error: daemon unavailable: ...` or `error: ResponseTooLarge` on
+stderr with exit 1. Config load errors are reported as `config error...` with
+exit 1. Offline config commands never contact the daemon.
 
 ## Python web dashboard
 
@@ -632,7 +644,7 @@ zig build test -Doptimize=ReleaseSafe
 LTO_CHARM_FUSE_TESTS=1 zig build test              # mounts real FUSE + runs emulator acceptance
 LTO_CHARM_FUSE_TESTS=1 zig build test -Doptimize=ReleaseSafe
 python3 -m unittest discover -s web -p 'test_*.py'
-bash scripts/test_install.sh      # requires built zig-out/bin binaries (or builds them)
+bash scripts/test_install.sh      # uses zig-out/bin; runs zig build itself if the binaries are missing
 scripts/share-smoke.sh --mount /some/writable/dir   # share smoke self-test
 ```
 

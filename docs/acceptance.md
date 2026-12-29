@@ -53,7 +53,7 @@ FUSE, so they run and pass.
 
 | # | Spec acceptance step | Automated coverage | Manual / open item |
 |---|---|---|---|
-| 1 | Install on a clean supported Linux box; configure SSD state, ZFS staging dataset, library and drive; start services. | `scripts/test_install.sh`: missing config copies the example and exits 1; valid emulator config installs binaries/web/units and emits share fragments idempotently; invalid config fails before installing; missing binaries fail; `scripts/share-smoke.sh` self-test on a plain directory. `packaging/systemd/*` are asserted in the test. | Clean-distro root install: create ZFS staging dataset (admin), edit `/etc/lto_charm/config.toml` (SCSI serials/paths or emulator), run `sudo scripts/install.sh`, check `systemctl status ltocharmd ltocharm-web`, `ltocharm config check`, `ltocharm status`. **Open** until run on a clean target box. |
+| 1 | Install on a clean supported Linux box; configure SSD state, ZFS staging dataset, library and drive; start services. | `scripts/test_install.sh`: missing config copies the example and exits 1; valid emulator config installs binaries/web/units and emits share fragments idempotently; invalid config fails before installing; missing binaries fail; `scripts/share-smoke.sh` self-test on a plain directory. The test asserts the installed unit copies under `/etc/systemd/system/` contain the expected `ExecStart` lines (the source `packaging/systemd/*` files are copied by the installer). | Clean-distro root install: create ZFS staging dataset (admin), edit `/etc/lto_charm/config.toml` (SCSI serials/paths or emulator), run `sudo scripts/install.sh`, check `systemctl status ltocharmd ltocharm-web`, `ltocharm config check`, `ltocharm status`. **Open** until run on a clean target box. |
 | 2 | Linux client mounts NFS export from `/etc/fstab`; accesses Samba share with a password; terminal and file manager. | No live NFS/Samba daemon in automated tests; generated fragments are unit-tested (`shares.zig`, installer tests). | Manual on server + Linux client: configure `nfs_clients`/`samba_user`, install NFS/Samba packages, `exportfs -ra`, `smbpasswd -a <user>`, restart services; add NFS/Samba fstab entries on client, `mount -a`, verify via terminal and file manager. **Open**. |
 | 3 | Through both shares: `cd`, `ls`, `mkdir`, `rmdir`, `touch`, copy, `cat`, edit, `mv`, `chmod`, `rm`, symlinks, hard links. | `scripts/share-smoke.sh` (run by `test_install.sh` against a local directory) exercises mkdir, write/read, cp, mv, chmod, hard link, symlink/readlink, touch, directory rename, rm/rmdir. Mounted FUSE integration tests (`src/fuse/integration_test.zig`) cover POSIX namespace operations, open flags, unlink-while-open, sparse/large I/O, mmap, recall eviction, and cross-process locks via a real kernel mount. | Run `scripts/share-smoke.sh --mount /mnt/lto` from a client on both the mounted NFS share and the mounted Samba share, plus equivalent manual terminal/file-manager operations. **Open** (live shares). |
 | 4 | Write more than staging's high watermark; sealing runs, files land on tape, staging drops below low watermark, status shows tape locations. | `Core.runMaintenance` unit test (`core.zig`) with high/low watermarks and seal idle; tape engine tests for seal pressure stopping at low watermark, chunk splitting, multi-tape spanning, pack/commit/free staging. Appliance acceptance test starts a daemon with `staging_high/low_percent = 0` and 64 KiB chunk targets, writes a 200 KiB file through the mount, waits for background maintenance to seal (staging `used_bytes` returns to 0, T1 `used_bytes` > 0), and checks status JSON shows the tape usage. | Manual live run with a configured staging dataset: write > high watermark, watch `ltocharm status` staging drop toward low and tape `used_bytes` grow; confirm tape locations in status. On real hardware this is part of the checklist. **Open** for live hardware; emulator path automated PASS. |
@@ -73,8 +73,8 @@ FUSE, so they run and pass.
 - **Mounted FUSE integration tests** (`src/fuse/integration_test.zig` plus gated
   mount/server tests): POSIX file/directory operations, open flags,
   unlink/rename-while-open, sparse files, large I/O, shared `mmap` round-trip,
-  archived recall and clean-copy eviction, cross-process `fcntl`/`flock`
-  advisory locks, INIT/export support and `.`/`..` LOOKUP.
+  archived recall and clean-copy eviction, and cross-process `fcntl`/`flock`
+  advisory locks.
 - **Appliance acceptance tests** (`src/appliance/acceptance_test.zig`):
   1. `daemon lifecycle, sealing, recall, edit, reclaim, restart,
      pause/resume`: real `daemon.run` thread with emulator backend (slots
@@ -108,8 +108,10 @@ mounts should remain in `/proc/self/mountinfo` after the suite.
   CDB/INQUIRY/element-status parsing, profiles, load/unload, mail-slot
   import/export and errors, drive framing/capacity/sense mapping, serial
   discovery, `ScsiBackend` through `Core`.
-- **FUSE layer unit tests**: ABI layouts, protocol handlers, flags/handles,
-  advisory locks, errors, mount option construction.
+- **FUSE layer unit tests** (ungated; also run in plain `zig build test`):
+  ABI layouts, protocol handlers, flags/handles (including INIT
+  `FUSE_EXPORT_SUPPORT`/`1042`), `.`/`..` LOOKUP via `Core.lookup`, advisory
+  locks, errors, mount option construction.
 - **Appliance units**: config parser/defaults/validation and derived paths;
   status JSON/text schema; logger rotation; JSON escaping; share renderers;
   API command dispatch and error mapping; control socket framing/cleanup; CLI
@@ -240,8 +242,8 @@ The smoke script creates `.lto_charm_smoke_<pid>` under the mount, exercises
 directories/files/copy/move/chmod/hard link/symlink/readlink/touch/rename/
 remove, cleans up, and prints `share smoke OK`. Also test terminal operations
 (`cd`, `ls`, `cat`, editor edit) and file-manager browse on both shares.
-Remember the Phase 1 root directory is owned/moded by the daemon's user
-(default root `0:0`, 0755); for a non-root client writer adjust ownership or
+Remember the Phase 1 root directory is owned by the daemon's user with mode
+`0755` (default root `0:0`); for a non-root client writer adjust ownership or
 permissions on the mounted root (or run the daemon as the intended single
 user), and for Samba ensure the Linux account/Samba password match.
 
