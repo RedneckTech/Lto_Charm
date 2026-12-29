@@ -727,6 +727,25 @@ test "schema v2: createFile marks staged_copy and unlink clears it" {
     try std.testing.expect(row.columnIsNull(2));
 }
 
+test "schema v3: inode ids are never reused after unlink" {
+    var env = try TestEnv.init(1_000);
+    defer env.deinit();
+    try std.testing.expectEqual(ROOT_ID, (try env.core.getattr(ROOT_ID)).id);
+
+    const a = try env.core.createFile(ROOT_ID, "a", 0o644, 1000, 1001, 1_100);
+    const id1 = a.id;
+    try env.core.unlink(ROOT_ID, "a", 1_200);
+    const b = try env.core.createFile(ROOT_ID, "b", 0o644, 1000, 1001, 1_300);
+    const id2 = b.id;
+    try std.testing.expect(id2 > id1);
+    try std.testing.expectEqual(@as(u64, 1), try env.core.lookup(ROOT_ID, "."));
+
+    const d = try env.core.mkdir(ROOT_ID, "d", 0o755, 1000, 1001, 1_400);
+    const s = try env.core.symlink(ROOT_ID, "s", "b", 1000, 1001, 1_500);
+    try std.testing.expect(d.id > id2);
+    try std.testing.expect(s.id > d.id);
+}
+
 test "unlink: last link marks version dead and removes staging blob" {
     var env = try TestEnv.init(1_000);
     defer env.deinit();

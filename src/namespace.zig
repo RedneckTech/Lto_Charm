@@ -51,6 +51,16 @@ fn versionStateFromSql(value: i64) Error!types.VersionState {
     };
 }
 
+/// Allocates the next monotonically increasing inode id from `inode_seq`.
+fn allocInodeId(idx: *Index) !u64 {
+    var stmt = try idx.db.prepare("INSERT INTO inode_seq DEFAULT VALUES");
+    defer stmt.finalize();
+    if (try stmt.step()) return error.Sqlite;
+    const rowid = idx.db.lastInsertRowid();
+    if (rowid <= 0) return error.Sqlite;
+    return @intCast(rowid);
+}
+
 pub const VersionInfo = struct {
     state: types.VersionState,
     staged_copy: bool,
@@ -200,23 +210,21 @@ pub fn mkdir(
         if (try existing.step()) return error.AlreadyExists;
     }
 
-    var inode_id: u64 = undefined;
+    const inode_id = try allocInodeId(idx);
     var insert_inode = try idx.db.prepare(
         \\INSERT INTO inodes (
-        \\    kind, mode, uid, gid, nlink, size,
+        \\    id, kind, mode, uid, gid, nlink, size,
         \\    atime_ns, mtime_ns, ctime_ns, current_version_id
-        \\) VALUES (?1, ?2, ?3, ?4, 2, 0, ?5, ?5, ?5, NULL)
+        \\) VALUES (?1, ?2, ?3, ?4, ?5, 2, 0, ?6, ?6, ?6, NULL)
     );
     defer insert_inode.finalize();
-    try insert_inode.bindInt64(1, @intCast(@backingInt(types.Kind.dir)));
-    try insert_inode.bindInt64(2, @intCast(mode & types.PERM_MASK));
-    try insert_inode.bindInt64(3, @intCast(uid));
-    try insert_inode.bindInt64(4, @intCast(gid));
-    try insert_inode.bindInt64(5, now_ns);
+    try insert_inode.bindInt64(1, try toSqlId(inode_id));
+    try insert_inode.bindInt64(2, @intCast(@backingInt(types.Kind.dir)));
+    try insert_inode.bindInt64(3, @intCast(mode & types.PERM_MASK));
+    try insert_inode.bindInt64(4, @intCast(uid));
+    try insert_inode.bindInt64(5, @intCast(gid));
+    try insert_inode.bindInt64(6, now_ns);
     if (try insert_inode.step()) return error.Sqlite;
-    const rowid = idx.db.lastInsertRowid();
-    if (rowid <= 0) return error.Sqlite;
-    inode_id = @intCast(rowid);
 
     var insert_dirent = try idx.db.prepare(
         "INSERT INTO dirents (parent_id, name, child_id) VALUES (?1, ?2, ?3)",
@@ -326,25 +334,23 @@ pub fn createFile(
         if (try existing.step()) return error.AlreadyExists;
     }
 
-    var inode_id: u64 = undefined;
+    const inode_id = try allocInodeId(idx);
     {
         var insert_inode = try idx.db.prepare(
             \\INSERT INTO inodes (
-            \\    kind, mode, uid, gid, nlink, size,
+            \\    id, kind, mode, uid, gid, nlink, size,
             \\    atime_ns, mtime_ns, ctime_ns, current_version_id
-            \\) VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?5, ?5, NULL)
+            \\) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0, ?6, ?6, ?6, NULL)
         );
         defer insert_inode.finalize();
-        try insert_inode.bindInt64(1, @intCast(@backingInt(types.Kind.file)));
-        try insert_inode.bindInt64(2, @intCast(mode & types.PERM_MASK));
-        try insert_inode.bindInt64(3, @intCast(uid));
-        try insert_inode.bindInt64(4, @intCast(gid));
-        try insert_inode.bindInt64(5, now_ns);
+        try insert_inode.bindInt64(1, try toSqlId(inode_id));
+        try insert_inode.bindInt64(2, @intCast(@backingInt(types.Kind.file)));
+        try insert_inode.bindInt64(3, @intCast(mode & types.PERM_MASK));
+        try insert_inode.bindInt64(4, @intCast(uid));
+        try insert_inode.bindInt64(5, @intCast(gid));
+        try insert_inode.bindInt64(6, now_ns);
         if (try insert_inode.step()) return error.Sqlite;
     }
-    const inode_rowid = idx.db.lastInsertRowid();
-    if (inode_rowid <= 0) return error.Sqlite;
-    inode_id = @intCast(inode_rowid);
 
     var version_id: u64 = undefined;
     {
@@ -639,27 +645,25 @@ pub fn symlink(
         if (try existing.step()) return error.AlreadyExists;
     }
 
-    var inode_id: u64 = undefined;
+    const inode_id = try allocInodeId(idx);
     {
         var insert_inode = try idx.db.prepare(
             \\INSERT INTO inodes (
-            \\    kind, mode, uid, gid, nlink, size,
+            \\    id, kind, mode, uid, gid, nlink, size,
             \\    atime_ns, mtime_ns, ctime_ns, symlink_target, current_version_id
-            \\) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, ?6, ?7, NULL)
+            \\) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7, ?7, ?8, NULL)
         );
         defer insert_inode.finalize();
-        try insert_inode.bindInt64(1, @intCast(@backingInt(types.Kind.symlink)));
-        try insert_inode.bindInt64(2, @intCast(0o777));
-        try insert_inode.bindInt64(3, @intCast(uid));
-        try insert_inode.bindInt64(4, @intCast(gid));
-        try insert_inode.bindInt64(5, @intCast(target.len));
-        try insert_inode.bindInt64(6, now_ns);
-        try insert_inode.bindBlob(7, target);
+        try insert_inode.bindInt64(1, try toSqlId(inode_id));
+        try insert_inode.bindInt64(2, @intCast(@backingInt(types.Kind.symlink)));
+        try insert_inode.bindInt64(3, @intCast(0o777));
+        try insert_inode.bindInt64(4, @intCast(uid));
+        try insert_inode.bindInt64(5, @intCast(gid));
+        try insert_inode.bindInt64(6, @intCast(target.len));
+        try insert_inode.bindInt64(7, now_ns);
+        try insert_inode.bindBlob(8, target);
         if (try insert_inode.step()) return error.Sqlite;
     }
-    const rowid = idx.db.lastInsertRowid();
-    if (rowid <= 0) return error.Sqlite;
-    inode_id = @intCast(rowid);
 
     {
         var insert_dirent = try idx.db.prepare(
