@@ -34,4 +34,5 @@ test {
     _ = @import("scsi/transport.zig");
     _ = @import("scsi/sense.zig");
     _ = @import("scsi/cdb.zig");
+    _ = @import("scsi/linux_sg.zig");
 }
