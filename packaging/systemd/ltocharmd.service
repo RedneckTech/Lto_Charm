@@ -1,0 +1,12 @@
+[Unit]
+Description=lto_charm tape-backed NAS daemon
+After=local-fs.target network.target
+Wants=network.target
+[Service]
+Type=simple
+ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config /etc/lto_charm/config.toml
+Restart=on-failure
+RuntimeDirectory=lto_charm
+RuntimeDirectoryMode=0755
+[Install]
+WantedBy=multi-user.target

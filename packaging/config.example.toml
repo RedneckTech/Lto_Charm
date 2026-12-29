@@ -1,0 +1,82 @@
+# lto_charm example configuration.
+#
+# Copy to /etc/lto_charm/config.toml, replace the placeholder tape serials
+# (or switch to the emulator backend for testing), then run the installer.
+# Relative paths are rejected; every path must be absolute.
+
+[paths]
+# Where the FUSE filesystem is mounted. This is also the path exported by
+# NFS and Samba.
+mount_point = "/srv/lto_charm"
+# Persistent daemon state: SQLite index, default logs, and emulator data.
+state_dir = "/var/lib/lto_charm"
+# ZFS-backed staging dataset for incoming data. On a real install this must
+# already exist, be writable, and be the root of a mounted ZFS filesystem;
+# the installer verifies this (findmnt reports fstype "zfs").
+staging_dir = "/var/lib/lto_charm/staging"
+# Defaults when omitted: <state_dir>/index.db and <state_dir>/ltocharmd.log.
+index_path = "/var/lib/lto_charm/index.db"
+# Unix control socket used by ltocharm and the web dashboard. Keep this
+# path <= 107 bytes; systemd's RuntimeDirectory=lto_charm creates /run/lto_charm.
+control_socket = "/run/lto_charm/control.sock"
+log_file = "/var/lib/lto_charm/ltocharmd.log"
+
+[tape]
+# "scsi" selects a physical LTO library/drive by serial number or /dev path.
+# "emulator" stores simulated tapes under tape.emulator_dir.
+backend = "scsi"
+library_serial = "REPLACE-WITH-LIBRARY-SERIAL"
+drive_serial = "REPLACE-WITH-DRIVE-SERIAL"
+# Instead of serials, you can select devices by path (use exactly one of
+# library_serial/library_path and one of drive_serial/drive_path):
+# library_path = "/dev/sg0"
+# drive_path = "/dev/sg1"
+timeout_ms = 60000
+erase_timeout_ms = 14400000
+max_block_bytes = 1048576
+max_record_bytes = 67112960
+# Emulator backend example (uncomment and set backend = "emulator" above):
+# emulator_dir = "/var/lib/lto_charm/emulator"
+# slots = ["T1", "T2"]
+slots = ["T1"]
+tape_capacity_bytes = 800000000000
+
+[policy]
+# Target size of each tape chunk before rolling over to a new chunk.
+chunk_target_bytes = 67108864
+# Seal an idle tape after this many seconds.
+seal_idle_seconds = 900
+# ZFS staging watermark policy (percent of dataset capacity).
+staging_high_watermark_percent = 80
+staging_low_watermark_percent = 60
+# Reclaim dead tape space once this percent of a tape is reclaimable.
+reclaim_dead_percent = 25
+
+[fuse]
+# Allow other local users (besides the daemon) to access the mount.
+allow_other = true
+max_read = 131072
+fsname = "lto_charm"
+subtype = "lto_charm"
+
+[daemon]
+maintenance_interval_ms = 5000
+workers = 4
+
+[shares]
+# NFS export written to /etc/exports.d/lto_charm.exports.
+nfs_enabled = true
+# Restrict this to your management/client subnet in production, e.g.
+# nfs_clients = ["192.168.1.0/24"]. "*" allows all clients.
+nfs_clients = ["*"]
+nfs_options = "rw,sync,no_subtree_check,sec=sys,fsid=0"
+# Samba share written to /etc/samba/smb.d/lto_charm.conf.
+samba_enabled = true
+samba_share_name = "lto_charm"
+samba_user = "ltocharm"
+
+[web]
+# Read-only dashboard listens on this address/port; keep 127.0.0.1 unless
+# you front it with a reverse proxy.
+bind = "127.0.0.1"
+port = 8080

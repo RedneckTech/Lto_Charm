@@ -1,0 +1,10 @@
+[Unit]
+Description=lto_charm read-only web dashboard
+After=ltocharmd.service
+Wants=ltocharmd.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config /etc/lto_charm/config.toml
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
