@@ -12,6 +12,7 @@ const ScsiBackend = scsi_backend.ScsiBackend;
 const discover = @import("../scsi/discover.zig");
 const fs_mod = @import("../fuse/fs.zig");
 const Fs = fs_mod.Fs;
+const ROOT_ID = @import("../types.zig").ROOT_ID;
 const mount_mod = @import("../fuse/mount.zig");
 const Mount = mount_mod.Mount;
 const server_mod = @import("../fuse/server.zig");
@@ -218,6 +219,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, cfg: *const config.Config, option
         .tape_policy = cfg.policyBytes(0),
     });
     defer core.close();
+
+    // The mount enforces kernel permissions with default_permissions, so the
+    // root inode must be owned by the daemon user or it cannot create files.
+    try core.chown(
+        ROOT_ID,
+        @intCast(std.os.linux.geteuid()),
+        @intCast(std.os.linux.getegid()),
+        now,
+    );
 
     const sf = try core.statfs();
     const staging_total = @as(u64, sf.blocks) * @as(u64, sf.bsize);
