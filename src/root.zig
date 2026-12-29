@@ -45,4 +45,6 @@ test {
     _ = @import("appliance/shares.zig");
     _ = @import("appliance/json.zig");
     _ = @import("appliance/status.zig");
+    _ = @import("appliance/log.zig");
+    _ = @import("appliance/api.zig");
 }
