@@ -6,7 +6,7 @@
 
 `lto_charm` turns an LTO tape library into bulk storage you use like any other HDD-based NAS: mount it over NFS or Samba, then open, edit, create, rename, and delete files with normal tools and file managers.
 
-> **Status:** Early development. Phase 1A (core foundation) is complete, the Phase 1B tape engine — tape format, emulator, sealing, recall, and reclaim — is implemented, the Phase 1C FUSE layer is implemented, and the Phase 1D SCSI backend — SG_IO changer/drive, LTO-3/4 profiles, and manual hardware checklist — is implemented with hardware-free fake tests (real-hardware checklist open). Appliance, shares, UI, and installer remain Plan 1E.
+> **Status:** All Phase 1A–1E plans are implemented: core foundation, tape engine, FUSE layer, SCSI backend, and appliance layer (config, daemon/CLI, Python dashboard, NFS/Samba config, installer/systemd, acceptance tests). Automated emulator/FUSE acceptance passes on the development host with `LTO_CHARM_FUSE_TESTS=1`; live NFS/Samba client acceptance and real-hardware acceptance remain manual checklists open per [docs/acceptance.md](docs/acceptance.md) and [docs/hardware-checklist.md](docs/hardware-checklist.md).
 
 ## How it works
 
@@ -48,34 +48,43 @@ Phase 3 broadens this to more hardware, multiple drives, and Windows/macOS clien
 - [x] Phase 1B: tape engine, emulator, seal/recall/reclaim
 - [x] Phase 1C: FUSE layer — direct /dev/fuse, mount helper, handles, locks, mmap
 - [x] Phase 1D: SCSI backend — SG_IO changer/drive, LTO-3/4 profiles, manual hardware checklist
-- [ ] Phase 1E: appliance — config, daemon/CLI, Python dashboard, NFS/Samba, installer
+- [x] Phase 1E: appliance — config, daemon/CLI, Python dashboard, NFS/Samba config, installer/systemd, acceptance
 
 ## Development
 
-**Requirements:** Zig 0.17.1. SQLite 3.46.1 is vendored and compiled into the core; no libfuse or vendor tape tools.
+**Requirements:** Zig 0.17.1, Python 3 (standard library only for the dashboard), and Bash for the installer/tests. SQLite 3.46.1 is vendored and compiled into the core; no libfuse or vendor tape tools. Live NFS/Samba/real-hardware operation additionally needs kernel FUSE, kernel NFS server, Samba, and supported SCSI hardware.
 
-Planned repository layout:
+Repository layout:
 
 | Path | Purpose |
 |---|---|
-| `src/` | Zig core: index, namespace, staging, tape, FUSE, CLI/daemon |
+| `src/` | Zig core: index, namespace, staging, tape, FUSE, SCSI, appliance (config/daemon/CLI) |
 | `vendor/sqlite/` | SQLite 3.46.1 amalgamation |
 | `docs/superpowers/` | Design spec and implementation plans |
-| `docs/` | Documentation: [FUSE layer](docs/fuse.md), [SCSI backend](docs/scsi.md), [real-hardware checklist](docs/hardware-checklist.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
-| `web/` | Plain Python 3 dashboard (later phase) |
+| `docs/` | Documentation: [appliance layer](docs/appliance.md), [acceptance checklist](docs/acceptance.md), [FUSE layer](docs/fuse.md), [SCSI backend](docs/scsi.md), [real-hardware checklist](docs/hardware-checklist.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
+| `web/` | Plain Python 3 read-only dashboard (`ltocharm_web.py`) and tests |
+| `packaging/` | Example config and systemd units (`ltocharmd.service`, `ltocharm-web.service`) |
+| `scripts/` | Installer (`install.sh`), installer tests (`test_install.sh`), share smoke test (`share-smoke.sh`) |
 
-Commands (available once the Phase 1A scaffold lands):
+Commands:
 
 ```sh
+zig build                                          # builds zig-out/bin/ltocharmd and zig-out/bin/ltocharm
+zig build -Doptimize=ReleaseSafe
 zig build test
+zig build test -Doptimize=ReleaseSafe
 zig fmt --check build.zig src
+python3 -m unittest discover -s web -p 'test_*.py'
+bash scripts/test_install.sh
 ```
 
-Mounted FUSE integration tests are opt-in: run `LTO_CHARM_FUSE_TESTS=1 zig build test` on a host with `/dev/fuse` and `fusermount3` available. Without the variable, or where mounting is unavailable, those tests are skipped cleanly.
+Mounted FUSE integration and emulator appliance acceptance tests are opt-in: run `LTO_CHARM_FUSE_TESTS=1 zig build test` (and `-Doptimize=ReleaseSafe` for optimized) on a host with `/dev/fuse` and `fusermount3` available. Without the variable, or where mounting is unavailable, those tests are skipped cleanly. Note that `zig build test` caches the run step without keying on `LTO_CHARM_FUSE_TESTS`; force/re-run the gated tests when switching modes (see [docs/acceptance.md](docs/acceptance.md)).
 
-SCSI backend tests use the in-process fake SCSI library/drive (`src/scsi/fake.zig`) and need no hardware; real-hardware validation follows [docs/hardware-checklist.md](docs/hardware-checklist.md).
+SCSI backend tests use the in-process fake SCSI library/drive (`src/scsi/fake.zig`) and need no hardware; real-hardware validation follows [docs/hardware-checklist.md](docs/hardware-checklist.md). Live NFS/Samba client and real-hardware acceptance are manual items tracked in [docs/acceptance.md](docs/acceptance.md).
 
-CI runs the format check and the test suite (Debug and ReleaseSafe) on every push and pull request. Tests use temporary directories and the emulated tape backend; real SCSI hardware acceptance is a separate manual checklist.
+Install on a target system with `sudo scripts/install.sh` after `zig build` (it expects `/etc/lto_charm/config.toml` to be edited after the first run copies the example, and on a live root install verifies ZFS staging and installs/emits systemd, NFS, and Samba configuration). See [docs/appliance.md](docs/appliance.md) for config schema, installer flags, share setup, and limitations.
+
+CI runs the format check, Debug and ReleaseSafe test suites, Debug and ReleaseSafe binary builds, the Python web tests, and the installer/share script tests on every push and pull request. CI does not enable `LTO_CHARM_FUSE_TESTS` (no `/dev/fuse` guarantee); tests use temporary directories and the emulated/fake backends, while real SCSI hardware, NFS, and Samba acceptance are separate manual checklists.
 
 ## Phase 1 scope and non-goals
 

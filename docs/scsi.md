@@ -11,7 +11,7 @@
 | `src/scsi/cdb.zig` | CDB builders for `TEST UNIT READY`, `INQUIRY` (standard and EVPD), `REWIND`, `READ(6)`, `WRITE(6)`, `SPACE(6)` EOD, `ERASE(6)`, `LOCATE(10)`, `READ POSITION` short, `LOG SENSE`, `MOVE MEDIUM`, and `READ ELEMENT STATUS`; parsers for standard INQUIRY, VPD page `0x80` serial, element-status pages (storage, import/export, data transfer), `READ POSITION` short, and LOG SENSE page `0x31`. |
 | `src/scsi/linux_sg.zig` | `SgDevice`: opens a `/dev/sg*` node read-write, implements `Transport.execute` with the Linux `SG_IO` ioctl (`0x2285`, interface `'S'`), and maps the kernel SG_IO header into `Result` or transport errors. The `SgIoHdr` extern struct is hand-written to match the Linux x86-64 ABI (88 bytes; compile-time size/offset tests); Zig 0.17 has no `@cImport`, so no C headers are used. |
 | `src/scsi/profile.zig` | `LibraryProfile` constants for the three supported changers, `DriveProfile`/`DriveGeneration` for LTO-3/LTO-4, and INQUIRY-string detection (`detectLibrary`, `detectDrive`). |
-| `src/scsi/library.zig` | `Library`: medium-changer wrapper over a `Transport` for `init`, `inventory`, `load`, and `unload`. Owns the discovered storage element addresses and drive element address. |
+| `src/scsi/library.zig` | `Library`: medium-changer wrapper over a `Transport` for `init`, `inventory`, `load`, `unload`, and mail-slot `importCartridge`/`exportCartridge`. Owns the discovered storage, import/export (I/O station or mailslot), and drive element addresses. |
 | `src/scsi/drive.zig` | `Drive`: LTO drive wrapper over a `Transport` for `init`, `erase`, `writeRecord`, `readRecordAt`, `capacityBytes`, and `remainingBytes`. Owns the record framing and position cache. |
 | `src/scsi/backend.zig` | `ScsiBackend`: adapts one `Library` plus one `Drive` to `TapeBackend` (`src/tape/backend.zig`), with `OpenOptions`, `open`, `create`, `destroy`, and `backend()`. |
 | `src/scsi/discover.zig` | Device identity helpers: `DeviceSelector.path` / `.serial`, sysfs VPD page `0x80` serial resolution (`resolve`), and listing `/dev/sg*` nodes (`listGenericDevices`). |
@@ -38,7 +38,7 @@ pub const DeviceSelector = union(enum) {
 
 Serial resolution requires the kernel to expose sysfs `vpd_pg80` for the device; if a changer or HBA does not provide it, use `.path` with a stable symlink instead.
 
-Example serial discovery flow (conceptual; the Phase 1D library has no config file or CLI yet):
+Example serial discovery flow (the Phase 1E daemon does this from `config.toml`'s `library_serial`/`drive_serial`, or uses the configured paths unchanged):
 
 1. Enumerate the generic devices: `lsscsi -g` or `discover.listGenericDevices`. This shows which `/dev/sgN` nodes are medium changers (type 8) and which are tape drives (type 1).
 2. Identify each device's serial from its sysfs page: `sg_inq --page=0x80 /dev/sgN` or read `/sys/class/scsi_generic/sgN/device/vpd_pg80` and decode the ASCII serial after the 4-byte header.
@@ -55,7 +55,7 @@ Example serial discovery flow (conceptual; the Phase 1D library has no config fi
 | `ts3100` | IBM TS3100 | 22 | I/O station (`io_station`) |
 | `storeever_1_8_g2` | HPE StoreEver 1/8 G2 | 8 | Mailslot (`mailslot`) |
 
-All three profiles set `has_io_element = true`. `max_storage_slots` is nominal profile metadata; actual inventory comes from the changer's `READ ELEMENT STATUS` storage descriptors, which must contain between 1 and 64 elements (otherwise `ReadFailed`). The profile's `io_element_kind` records whether the import/export element is an I/O station or a mailslot; the changer inventory queries only storage (element type `2`) and data-transfer (element type `4`) pages, so I/O-station and mailslot elements are never exposed as `TapeBackend` slots.
+All three profiles set `has_io_element = true`. `max_storage_slots` is nominal profile metadata; actual inventory comes from the changer's `READ ELEMENT STATUS` storage descriptors, which must contain between 1 and 64 elements (otherwise `ReadFailed`). The profile's `io_element_kind` records whether the import/export element is an I/O station or a mailslot. Inventory discovers import/export elements separately (element type `3`, see below) and reads storage (type `2`) and data-transfer (type `4`) pages for `TapeBackend` slots; I/O-station and mailslot elements are never exposed as `TapeBackend` slots.
 
 Library detection (`profile.detectLibrary`) matches the standard INQUIRY vendor/product strings case-insensitively, in this order:
 
@@ -110,7 +110,50 @@ Both `load` and `unload` call `inventory` first, then send `MOVE MEDIUM` (`0xA5`
   - missing `drive_address` or failed `MOVE MEDIUM` → `UnloadFailed`.
   - otherwise moves the drive address → the loaded slot's storage address (returning the cartridge to its source slot).
 
-Because `load`/`unload` re-inventory first, they see cartridges moved manually and fail with the errors above rather than issuing blind moves. `Library.deinit` frees `storage_addresses` and clears `drive_address`.
+Because `load`/`unload` re-inventory first, they see cartridges moved manually and fail with the errors above rather than issuing blind moves. `Library.deinit` frees `storage_addresses` and `io_addresses` and clears `drive_address`.
+
+### Import/export element (type `3`) discovery
+
+`Library` reads `READ ELEMENT STATUS` for import/export elements (`ElementType.import_export = 0x03`) in two places:
+
+- `inventory()` refreshes `io_addresses` best-effort after reading storage. A missing, failed, or malformed type-3 page simply clears `io_addresses` (empty) and never fails inventory, so libraries without an I/O element remain usable.
+- `importCartridge()` and `exportCartridge()` read the type-3 page fresh for each move and choose the **lowest-address** import/export element returned. If no element exists, the operation returns `NoMailSlot`; a failed/check-condition/parse error reading the page returns `ReadFailed`.
+
+I/O-station (TL2000/TS3100) and mailslot (StoreEver 1/8 G2) elements are not exposed as storage slots or moved by `load`/`unload`.
+
+### Mail-slot import and export
+
+Both operations re-inventory first to refresh the storage map and presence state, then issue `MOVE MEDIUM` (`0xA5`) with transport address `0`:
+
+- `importCartridge(slot)` (I/O element → storage slot):
+  - `slot == 0` or `slot > slots.len` → `InvalidSlot`;
+  - storage slot already present → `SlotOccupied`;
+  - missing type-3 element → `NoMailSlot`; type-3 element not full → `MailSlotEmpty`;
+  - `MOVE MEDIUM(io_address → storage_addresses[slot-1])` failure/check condition/non-GOOD status → `MoveFailed`;
+  - success moves the cartridge (and its barcode) from the I/O element into the storage slot; a subsequent `inventory` reports it present at that slot.
+- `exportCartridge(slot)` (storage slot → I/O element):
+  - invalid/out-of-range slot → `InvalidSlot`;
+  - storage slot not present → `SlotEmpty`;
+  - missing type-3 element → `NoMailSlot`; type-3 element already full → `MailSlotFull`;
+  - `MOVE MEDIUM(storage_addresses[slot-1] → io_address)` failure → `MoveFailed`;
+  - success leaves the storage slot empty and puts the cartridge in the I/O element.
+
+Callers should **unload the drive before exporting** a slot that may be loaded: `inventory()` overlays the drive-loaded cartridge back into its source storage slot (`present = true`, DTE barcode/source address), so `exportCartridge` would address the empty storage element while the cartridge is actually in the drive. The engine's drive swaps unload before other moves; the CLI/API surface does not enforce this beyond the underlying move result.
+
+Mail-slot error set (`Library.MoveError`, also re-exported as `scsi.library.MoveError`):
+
+| Error | Meaning |
+|---|---|
+| `NoMailSlot` | No import/export element (type `3`) was reported. |
+| `MailSlotEmpty` | Import attempted when the I/O element/mailslot has no cartridge. |
+| `MailSlotFull` | Export attempted when the I/O element/mailslot is already full. |
+| `SlotEmpty` | Export attempted from a storage slot with no cartridge. |
+| `SlotOccupied` | Import targeted a storage slot that already has a cartridge. |
+| `InvalidSlot` | Slot is `0` or beyond the discovered storage slots. |
+| `MoveFailed` | `MOVE MEDIUM` failed (transport, check condition, or non-GOOD status). |
+| `ReadFailed` | Inventory or the fresh `READ ELEMENT STATUS` for the move failed. |
+
+`load`/`unload` continue to return `TapeBackend.Error` values (`InvalidSlot`, `SlotEmpty`, `DriveOccupied`, `DriveEmpty`, `LoadFailed`, `UnloadFailed`, `ReadFailed`); the mail-slot methods use `MoveError`. `Library.importCartridge`/`exportCartridge` are exposed through `ScsiBackend.importCartridge`/`exportCartridge` and wired into the daemon's `AdminOps`: the control API `import <slot>`/`export <slot>` and CLI `ltocharm import <slot>`/`ltocharm export <slot>` call them and then `Core.refreshInventory`. The emulator backend has no `AdminOps` and returns `operation not supported by this backend`.
 
 Changer error summary:
 
@@ -229,7 +272,7 @@ Lifecycle:
 - `ScsiBackend.open(io, gpa, options)` opens two `SgDevice` handles read-write (`library_path`, `drive_path`, initial timeout `timeout_ms`), wraps the changer in `Library.init`, wraps the drive in `Drive.init` with `max_block_bytes`/`max_record_bytes`/`timeout_ms`/`erase_timeout_ms`, and allocates the `ScsiBackend`. On any failure, `errdefer` closes opened handles and frees allocated state. A missing path surfaces as `FileNotFound`; an unknown model as `UnsupportedLibrary`/`UnsupportedDrive`.
 - `ScsiBackend.create(gpa, library, drive)` wraps already-constructed `Library` and `Drive` values (used by tests with `FakeLibrary`); it owns no `SgDevice` handles (`library_sg`/`drive_sg` are `null`).
 - `ScsiBackend.destroy()` deinitializes the library and drive, closes and destroys any owned `SgDevice` handles, and frees the `ScsiBackend`.
-- `ScsiBackend.backend()` returns the `TapeBackend` value whose vtable delegates `inventory`/`load`/`unload` to `Library`, `erase`/`writeRecord`/`readRecordAt`/`capacityBytes`/`remainingBytes` to `Drive`, and calls `Drive.invalidatePosition()` after every `load` and `unload`.
+- `ScsiBackend.backend()` returns the `TapeBackend` value whose vtable delegates `inventory`/`load`/`unload` to `Library`, `erase`/`writeRecord`/`readRecordAt`/`capacityBytes`/`remainingBytes` to `Drive`, and calls `Drive.invalidatePosition()` after every `load` and `unload`. Separately, `ScsiBackend.importCartridge(slot)` and `ScsiBackend.exportCartridge(slot)` delegate directly to the `Library` mail-slot methods (used by the daemon's `AdminOps`).
 
 ## `Core` and `TapeEngine` integration
 
@@ -245,16 +288,16 @@ Lifecycle:
 
 Automated tests are hardware-free: `zig build test` runs the unit tests in `src/scsi/` plus the rest of the suite. `FakeLibrary` (`src/scsi/fake.zig`) serves both a changer transport and a drive transport from one in-process object, implementing the same CDBs as the real code (`INQUIRY`, `READ ELEMENT STATUS`, `MOVE MEDIUM`, variable `READ(6)`/`WRITE(6)`, `LOCATE(10)`, `SPACE(6)`, `READ POSITION`, `REWIND`, `ERASE(6)`, `LOG SENSE`). It supports TL2000/TS3100/StoreEver address maps, configurable slots/barcodes/capacity/initial loaded slot/serial, and fault hooks (`fail_next_move`, `fail_next_read_element`, `fail_log_sense`, `appendRawBlock`).
 
-Coverage includes CDB byte encoding and parsers, fixed/descriptor sense parsing, profile detection/rejection, SG_IO header layout and result mapping (including a failure-path ioctl against `/dev/null`), library inventory/loaded-drive overlay/load/unload/errors, drive framing across blocks, append/reopen/erase, capacity and LOG SENSE fallback, tape-full/corrupt-framing/option validation, `ScsiBackend` through `Core` (seal, tape swap, recall), device open failure, and sysfs serial discovery. No live SCSI hardware is exercised by automated tests; real-device acceptance is manual and tracked in [hardware-checklist.md](hardware-checklist.md).
+Coverage includes CDB byte encoding and parsers, fixed/descriptor sense parsing, profile detection/rejection, SG_IO header layout and result mapping (including a failure-path ioctl against `/dev/null`), library inventory/loaded-drive overlay/load/unload/errors, mail-slot import/export and error mapping (`MailSlotEmpty`, `MailSlotFull`, `SlotOccupied`, `MoveFailed`), drive framing across blocks, append/reopen/erase, capacity and LOG SENSE fallback, tape-full/corrupt-framing/option validation, `ScsiBackend` through `Core` (seal, tape swap, recall) and mail-slot delegation, device open failure, and sysfs serial discovery. No live SCSI hardware is exercised by automated tests; real-device acceptance is manual and tracked in [hardware-checklist.md](hardware-checklist.md).
 
 ## Known limitations (Phase 1D)
 
 - **Single drive:** one library and one drive per `ScsiBackend`; one loaded slot at a time. Multi-drive scheduling is later work.
 - **LTO-3/LTO-4 only:** other LTO generations and library models are rejected at init (`UnsupportedDrive`/`UnsupportedLibrary`).
 - **`LOCATE(10)` 32-bit limit:** record offsets are physical block indices addressed by `LOCATE(10)`; offsets above `maxInt(u32)` blocks cannot be read and are rejected as `RecordNotFound`. Block size bounds (`max_block_bytes <= 0xFFFFFF`) and record-size limits apply as above.
-- **Library-only Phase 1D:** there is no CLI, config file, daemon, installer, or runtime device discovery loop yet; those are Phase 1E. `ScsiBackend.open`, `discover.resolve`, and `Core` are the integration building blocks.
+- **No runtime device re-discovery/hot-plug:** Phase 1E config/daemon/CLI resolve and open devices once at daemon startup; there is no re-scan loop or hot-plug handling, and a changed `/dev/sg*` topology needs a daemon restart. SCSI remains single-library, single-drive.
 - **Linux `SG_IO` only:** device access uses `/dev/sg*` and the `SG_IO` ioctl; no Windows/macOS, `/dev/st`, or vendor-tool backends, and no retry/backoff or TapeAlert handling beyond the sense mapping above.
 - **Serial discovery depends on sysfs `vpd_pg80`:** `DeviceSelector.serial` only works when the kernel exposes `/sys/class/scsi_generic/sg*/device/vpd_pg80`; otherwise use `.path` with a stable symlink.
-- **I/O station/mailslot excluded:** changer inventory reads only storage (type `2`) and data-transfer (type `4`) elements; import/export/IO-station elements (type `3`) are not `TapeBackend` slots and there is no import/export operation yet. The profile records whether the library's element is an I/O station or mailslot for the Phase 1E CLI.
+- **I/O station/mailslot handling:** type-3 import/export elements are not `TapeBackend` slots; `importCartridge`/`exportCartridge` use the lowest-address type-3 element reported (one I/O station or mailslot in the supported profiles). There is no door/operator-panel control or media-label printing, and `export` requires the cartridge not to be loaded in the drive. The emulator backend has no mail slot, so CLI/API `import`/`export` return `operation not supported by this backend`; live I/O-station/mailslot behavior on physical libraries remains part of the manual hardware checklist.
 - **No header inspection for foreign media:** inventory does not inspect cartridge headers to classify foreign media (a Phase 1B limitation). All newly seen labelled cartridges enter `unformatted`; they are only written after an explicit `initializeTape`. `foreign`/`bad` states exist in the index but are not detected during inventory.
 - **Label metadata and capacity:** barcodes come from the changer PVolTag (trimmed; up to 32 bytes in the PVolTag descriptor, whose length must be at least 48) and are required by the engine; capacity/remaining come from LOG SENSE in whole MiB, with the LTO native capacity fallback used only for `capacityBytes()`.

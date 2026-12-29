@@ -21,3 +21,11 @@ jobs:
         run: zig build test
       - name: Test (ReleaseSafe)
         run: zig build test -Doptimize=ReleaseSafe
+      - name: Build binaries (Debug)
+        run: zig build
+      - name: Build binaries (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Web tests (Python)
+        run: python3 -m unittest discover -s web -p 'test_*.py'
+      - name: Installer and share script tests
+        run: bash scripts/test_install.sh

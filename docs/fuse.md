@@ -49,8 +49,10 @@ the FUSE layer adds protocol encoding, per-request locking, and advisory locks.
   Non-`INIT` requests before `INIT` return `-EIO`; `DESTROY` sets `destroyed`
   and the server stops after replying.
 - Phase 1C is a single-server design: one `Fs`/`Server` per mount, with no
-  daemon scheduler or multi-server coordination yet. A sealer/maintenance
-  caller must share or externally serialize with `core_mutex`.
+  multi-server coordination. The Phase 1E daemon serializes maintenance and
+  control-API operations with FUSE workers through `Fs.lockCore()` /
+  `Fs.unlockCore()`; any other sealer/maintenance caller must do the same (or
+  otherwise serialize with `core_mutex`).
 
 ## Protocol and INIT
 
@@ -63,9 +65,13 @@ the FUSE layer adds protocol encoding, per-request locking, and advisory locks.
   - `major = 7`
   - `minor = min(in.minor, 31)`
   - `max_readahead = min(in.max_readahead, 128 KiB)`
-  - `flags = (FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS) & in.flags`
-    (`1 << 1` and `1 << 10`; no writeback cache, `EXPORT_SUPPORT`, `DONT_MASK`,
-    `ATOMIC_O_TRUNC`, or other capability flags are enabled)
+  - `flags = (FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS | FUSE_EXPORT_SUPPORT) &
+    in.flags` (`1 << 1`, `1 << 4`, and `1 << 10`; `(1<<1)|(1<<4)|(1<<10) =
+    1042`; no writeback cache, `DONT_MASK`, `ATOMIC_O_TRUNC`, or other
+    capability flags are enabled). `FUSE_EXPORT_SUPPORT` advertises that the
+    filesystem can be NFS-exported by the kernel `nfsd` server; live export
+    also requires the kernel `nfsd` export path and an `allow_other` mount so
+    `nfsd`/Samba can access files as other users.
   - `max_background = 16`, `congestion_threshold = 12`
   - `max_write = 128 KiB` (`abi.MAX_WRITE = 131072`)
   - `time_gran = 1` (nanosecond granularity)
@@ -152,7 +158,7 @@ Supported opcodes (the dispatcher returns `-ENOSYS` for any other opcode):
 
 | Opcode | Semantics |
 |---|---|
-| `LOOKUP` (1) | Looks up `name` in `header.nodeid` directory; returns `EntryOut` (zero validity timeouts). |
+| `LOOKUP` (1) | Looks up `name` in `header.nodeid` directory; returns `EntryOut` (zero validity timeouts). `.` resolves to the directory itself and `..` to its parent (root's parent is root) via `Core.lookup`; this supports kernel `nfsd` export lookups together with `FUSE_EXPORT_SUPPORT`. |
 | `GETATTR` (3) | Body may be empty or a `GetattrIn`; uses `header.nodeid`, ignores `fh`; returns `AttrOut`. |
 | `SETATTR` (4) | Requires `SetattrIn`. Applies `FATTR_MODE` (mode & `0o7777`), `FATTR_UID`/`FATTR_GID`, `FATTR_SIZE` (truncate), and `FATTR_ATIME`/`FATTR_MTIME` (including `*_NOW`); ignores `FATTR_FH`/`FATTR_CTIME`; returns fresh `AttrOut`. |
 | `ACCESS` (34) | Optional `AccessIn` body; verifies the inode exists (`ENOENT` otherwise). Permission enforcement is done by the kernel via `default_permissions`; this handler does not evaluate mode bits. |
@@ -409,13 +415,16 @@ LTO_CHARM_FUSE_TESTS=1 zig build test -Doptimize=ReleaseSafe
 
 ## Known limitations
 
-- Phase 1C is a single server/process design (`Fs` + `Server` per mount); no
-  daemon, CLI, or multi-server coordination exists yet. Sealing/maintenance is
-  driven by callers and must not run concurrently with `Fs` without
-  synchronization (Phase 1D–1E will add the daemon/installer layers).
-- `FUSE_EXPORT_SUPPORT` is not negotiated, so NFS re-export of the FUSE
-  mount is not validated in this phase (Plan 1E will validate kernel NFS
-  export and enable it if needed).
+- Phase 1C is a single server/process design (`Fs` + `Server` per mount); the
+  Phase 1E daemon (`ltocharmd`) adds the maintenance loop, control API, and
+  CLI and serializes its Core/backend access with `Fs.lockCore()`; there is no
+  multi-server coordination. Any other sealer/maintenance caller must not run
+  concurrently with `Fs` without the same synchronization.
+- `FUSE_EXPORT_SUPPORT` is negotiated and `.`/`..` LOOKUPS are supported, so
+  the kernel NFS server can re-export the FUSE mount. Live kernel `nfsd`
+  export on target kernels is a manual acceptance item (see
+  [acceptance.md](acceptance.md)) and requires `allow_other`; a userspace NFS
+  server is not included.
 - No writeback cache, no `ATOMIC_O_TRUNC`, no `DONT_MASK`, no `POSIX_ACL`,
   no xattrs/ACLs. Attribute/entry caches have zero timeout, so every
   lookup/getattr goes to the server.
