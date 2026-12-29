@@ -6,7 +6,7 @@
 
 | File | Role |
 |---|---|
-| `src/scsi/transport.zig` | Transport-neutral SCSI interface: `Transport` vtable with `execute(Command) -> Result`, `Status` constants (`good`, `check_condition`, `busy`, `reservation_conflict`, `task_set_full`), `Direction` (`none`, `to_device`, `from_device`), and errors `TransportFailed`/`Timeout`. `Command` carries a 16-byte CDB, CDB length, data direction, data buffer, and optional timeout. `Result` carries status, up to 32 bytes of sense data, and the residual transfer count (SG_IO convention: requested minus actual); `transferred(requested)` converts the residual to bytes moved. |
+| `src/scsi/transport.zig` | Transport-neutral SCSI interface: `Transport` vtable whose `execute` method has the signature `execute(cmd: *const Command, result: *Result) transport.Error!void` (the vtable adds `ctx: *anyopaque`) and fills `result` in place; `Status` constants (`good`, `check_condition`, `busy`, `reservation_conflict`, `task_set_full`), `Direction` (`none`, `to_device`, `from_device`), and errors `TransportFailed`/`Timeout`. `Command` carries a 16-byte CDB, CDB length, data direction, data buffer, and optional timeout. `Result` carries status, up to 32 bytes of sense data, and the residual transfer count (SG_IO convention: requested minus actual); `transferred(requested)` converts the residual to bytes moved. |
 | `src/scsi/sense.zig` | Fixed (`0x70`/`0x71`) and descriptor (`0x72`/`0x73`) sense parsing into `Sense` (key, ASC/ASCQ, VALID, ILI, EOM, filemark, information), plus predicates `isMediumNotPresent`, `isEod`, and `isVolumeOverflow`. Malformed, short, or unknown response codes return `null`. |
 | `src/scsi/cdb.zig` | CDB builders for `TEST UNIT READY`, `INQUIRY` (standard and EVPD), `REWIND`, `READ(6)`, `WRITE(6)`, `SPACE(6)` EOD, `ERASE(6)`, `LOCATE(10)`, `READ POSITION` short, `LOG SENSE`, `MOVE MEDIUM`, and `READ ELEMENT STATUS`; parsers for standard INQUIRY, VPD page `0x80` serial, element-status pages (storage, import/export, data transfer), `READ POSITION` short, and LOG SENSE page `0x31`. |
 | `src/scsi/linux_sg.zig` | `SgDevice`: opens a `/dev/sg*` node read-write, implements `Transport.execute` with the Linux `SG_IO` ioctl (`0x2285`, interface `'S'`), and maps the kernel SG_IO header into `Result` or transport errors. The `SgIoHdr` extern struct is hand-written to match the Linux x86-64 ABI (88 bytes; compile-time size/offset tests); Zig 0.17 has no `@cImport`, so no C headers are used. |
@@ -33,7 +33,7 @@ pub const DeviceSelector = union(enum) {
 - **`.path`** is returned unchanged (duplicated). Use a stable symlink such as `/dev/disk/by-path/...` or a udev-generated `/dev/lto_charm/*` link; do **not** rely on `/dev/sgN` numbering, which can change across reboots and HBA re-enumeration.
 - **`.serial`** scans `/sys/class/scsi_generic/`. Only entries whose names start with `sg` are considered. For each entry `sgN`, `resolve` reads `<sysfs_root>/class/scsi_generic/sgN/device/vpd_pg80` (up to 1024 bytes, positional read) and parses it as a SCSI VPD page `0x80` unit serial page: byte 1 must be `0x80`, byte 3 is the page length, and trailing spaces/NULs are trimmed. An exact string match returns `<dev_root>/sgN`. Entries whose `vpd_pg80` cannot be opened or parsed are skipped.
 - `ResolveOptions` defaults to `sysfs_root = "/sys"`, `dev_root = "/dev"` (tests override these with temporary directories).
-- `resolve` errors: `DeviceNotFound` (no `sg*` device matches; path selectors never return this), `SysfsUnavailable` (the `scsi_generic` class directory cannot be opened or iterated, including a missing/relative root), and `OutOfMemory`.
+- `resolve` errors: `DeviceNotFound` (no `sg*` device matches; path selectors never return this), `SysfsUnavailable` (the `scsi_generic` class directory cannot be opened or iterated; a relative `sysfs_root` is resolved against the current working directory, so valid relative roots work while nonexistent or unopenable roots fail), and `OutOfMemory`.
 - `listGenericDevices` enumerates all `sg*` entries under the same sysfs class and returns `/dev/sg*` paths sorted lexicographically (not numerically: `sg10` sorts before `sg2`). `freeDevicePaths` releases the result.
 
 Serial resolution requires the kernel to expose sysfs `vpd_pg80` for the device; if a changer or HBA does not provide it, use `.path` with a stable symlink instead.
@@ -90,7 +90,7 @@ Unknown library or drive models are never guessed at: they are rejected at init 
 Each `inventory` call issues `READ ELEMENT STATUS` (`0xB8`) with the VolTag bit set (`byte 1 |= 0x10`), start address `0`, number of elements `0` (all), and allocation length `0xFFFF`; the buffer is 65,535 bytes and the response is parsed by `cdb.parseElementStatus`.
 
 - **Storage page (element type `2`)**: element descriptors are returned in the order the changer reports them, and become `TapeBackend` slots numbered `1..N` in that order. `Library` saves the discovered storage element addresses (`storage_addresses`) so later load/unload commands address the same elements; the numbering is stable storage order as long as the changer reports the same order.
-- **Presence and barcode**: a slot is `present` when the descriptor's Full bit is set. With PVolTag (`desc_len` 48, page header byte 1 bit `0x80`), the 32-byte PVolTag field is trimmed of trailing spaces and NULs; a non-empty tag becomes the slot barcode. A present cartridge with no tag is reported as `present = true`, `barcode = null` (unlabelled) and is never auto-used by `Core`.
+- **Presence and barcode**: a slot is `present` when the descriptor's Full bit is set. With PVolTag (page header byte 1 bit `0x80`; `desc_len` must be at least 48, and the parser reads the 32-byte PVolTag field `desc[12..44]`), the PVolTag field is trimmed of trailing spaces and NULs; a non-empty tag becomes the slot barcode. A present cartridge with no tag is reported as `present = true`, `barcode = null` (unlabelled) and is never auto-used by `Core`.
 - **Data-transfer page (element type `4`)**: `Library` reads the DTE page and chooses the lowest-address drive element, which becomes `drive_address`. If the DTE reports Full, the drive holds a cartridge: `SValid` must also be set and the drive's `source_address` must match one of the storage addresses just read (otherwise `ReadFailed`). The matching slot is overlaid as `present = true` with the DTE's PVolTag barcode when non-empty (replacing any storage-page barcode), and `loaded_slot` is that slot's 1-based number. This reconstructs the loaded cartridge when the changer's storage page omits it (a loaded cartridge is no longer in its slot). If the DTE is not Full, `loaded_slot` is `null`. A missing DTE page, zero or more than 64 storage elements, malformed data, or any command failure yields `ReadFailed`.
 
 Slot barcodes and `present` flags are allocated in the caller's allocator and freed by `Inventory.deinit`; `storage_addresses` and `drive_address` are owned by `Library` and refreshed on every inventory.
@@ -152,9 +152,9 @@ The drive backend stores each `TapeBackend` record as a sequence of variable-len
 - A logical record of `len` bytes is framed as `[u32 LE len][record bytes]`. The framed size is `total = 4 + len`, split into `ceil(total / B) = (total + B - 1) / B` physical blocks.
 - **Block 0** contains the 4-byte little-endian length prefix followed by the first `min(B, total) - 4` record bytes. When `B == 4`, block 0 is only the length prefix.
 - **Continuation blocks** contain raw record bytes, each up to `B` bytes.
-- `writeRecord` rejects empty records and records longer than `max_record_bytes` (default `64 MiB + 4096 = 67,112,960`; valid up to `maxInt(u32)`) with `WriteFailed`.
+- A record may be `1..=max_record_bytes` bytes long (the length prefix is a non-zero `u32`); `writeRecord` rejects empty records and records longer than `max_record_bytes` (default `64 MiB + 4096 = 67,112,960`; valid up to `maxInt(u32)`) with `WriteFailed`.
 - `writeRecord` returns the **starting physical block index** of block 0 (the drive position before writing the first block), not a byte offset. `next_block` advances by the block count. The value is stored in `chunks.tape_offset` and is opaque to the format/engine layers.
-- `readRecordAt(offset)` requires `offset <= maxInt(u32)` (else `RecordNotFound`), issues `LOCATE(10)` to that block index, reads block 0, validates `4 <= len <= max_record_bytes` and that the transferred length is exactly `min(B, 4 + len)`, then reads continuation blocks, each exactly `min(B, remaining)` bytes, until `len` bytes are collected. Any framing mismatch, short read, or premature EOD inside a record returns `CorruptRecord`; EOD at the first block returns `RecordNotFound`.
+- `readRecordAt(offset)` requires `offset <= maxInt(u32)` (else `RecordNotFound`), issues `LOCATE(10)` to that block index, reads block 0, validates `1 <= len <= max_record_bytes` and that the transferred length is exactly `min(B, 4 + len)`, then reads continuation blocks, each exactly `min(B, remaining)` bytes, until `len` bytes are collected. Any framing mismatch, short read, or premature EOD inside a record returns `CorruptRecord`; EOD at the first block returns `RecordNotFound`.
 - Offset `0` is the first physical block of the tape (the first record after erase). `ERASE(6)` LONG resets the drive and returns the next write offset to `0`.
 
 ### Append and position handling
@@ -182,12 +182,15 @@ The drive backend stores each `TapeBackend` record as a sequence of variable-len
 
 | Operation | Sense / failure | Mapped `TapeBackend.Error` |
 |---|---|---|
-| `erase` (REWIND, ERASE(6) LONG) | NOT READY, ASC `0x3A` (medium not present) | `DriveEmpty` |
-| `erase` (any step, including final REWIND) | any other check condition, non-GOOD status, transport error | `EraseFailed` |
+| `erase` initial REWIND | NOT READY, ASC `0x3A` (medium not present) | `DriveEmpty` |
+| `erase` initial REWIND | other check condition, non-GOOD status, transport error | `EraseFailed` |
+| `erase` ERASE(6) LONG | NOT READY, ASC `0x3A` | `DriveEmpty` |
+| `erase` ERASE(6) LONG | other check condition, non-GOOD status, transport error | `EraseFailed` |
+| `erase` final REWIND | any check condition (including NOT READY, ASC `0x3A`), non-GOOD status, transport error | `EraseFailed` |
 | `writeRecord` (SPACE EOD / READ POSITION setup) | NOT READY, ASC `0x3A` | `DriveEmpty` |
 | `writeRecord` / `WRITE(6)` | NOT READY, ASC `0x3A` | `DriveEmpty` |
-| `writeRecord` / `WRITE(6)` | VOLUME OVERFLOW key `0x0D` with ASC `0x00`, ASCQ `0x02`, or ASC `0x00`, ASCQ `0x02` (EOM) | `TapeFull` |
-| `writeRecord` | other check condition, non-GOOD status, transport error, non-zero residual, empty or oversized record | `WriteFailed` |
+| `writeRecord` / `WRITE(6)` | `isVolumeOverflow()` (VOLUME OVERFLOW key `0x0D`, ASC `0x00`, ASCQ `0x02`) or any sense with ASC `0x00`, ASCQ `0x02` (EOM; mapped regardless of sense key) | `TapeFull` |
+| `writeRecord` (any step) | other check condition, non-GOOD status, transport error, non-zero residual, empty or oversized record | `WriteFailed` |
 | `readRecordAt` `LOCATE(10)` | NOT READY, ASC `0x3A` | `DriveEmpty` |
 | `readRecordAt` `LOCATE(10)` | EOD: BLANK CHECK `0x08`, ASC `0x00`, ASCQ `0x05` | `RecordNotFound` |
 | `readRecordAt` `LOCATE(10)` | other check condition, non-GOOD status, transport error | `ReadFailed` |
@@ -254,4 +257,4 @@ Coverage includes CDB byte encoding and parsers, fixed/descriptor sense parsing,
 - **Serial discovery depends on sysfs `vpd_pg80`:** `DeviceSelector.serial` only works when the kernel exposes `/sys/class/scsi_generic/sg*/device/vpd_pg80`; otherwise use `.path` with a stable symlink.
 - **I/O station/mailslot excluded:** changer inventory reads only storage (type `2`) and data-transfer (type `4`) elements; import/export/IO-station elements (type `3`) are not `TapeBackend` slots and there is no import/export operation yet. The profile records whether the library's element is an I/O station or mailslot for the Phase 1E CLI.
 - **No header inspection for foreign media:** inventory does not inspect cartridge headers to classify foreign media (a Phase 1B limitation). All newly seen labelled cartridges enter `unformatted`; they are only written after an explicit `initializeTape`. `foreign`/`bad` states exist in the index but are not detected during inventory.
-- **Label metadata and capacity:** barcodes come from the changer PVolTag (trimmed; up to 32 bytes in the 48-byte descriptor) and are required by the engine; capacity/remaining come from LOG SENSE in whole MiB, with the LTO native capacity fallback used only for `capacityBytes()`.
+- **Label metadata and capacity:** barcodes come from the changer PVolTag (trimmed; up to 32 bytes in the PVolTag descriptor, whose length must be at least 48) and are required by the engine; capacity/remaining come from LOG SENSE in whole MiB, with the LTO native capacity fallback used only for `capacityBytes()`.
