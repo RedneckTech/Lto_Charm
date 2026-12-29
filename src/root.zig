@@ -47,4 +47,5 @@ test {
     _ = @import("appliance/status.zig");
     _ = @import("appliance/log.zig");
     _ = @import("appliance/api.zig");
+    _ = @import("appliance/control.zig");
 }
