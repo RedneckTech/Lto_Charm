@@ -30,4 +30,5 @@ test {
     _ = @import("fuse/fs.zig");
     _ = @import("fuse/locks.zig");
     _ = @import("fuse/server.zig");
+    _ = @import("fuse/integration_test.zig");
 }
