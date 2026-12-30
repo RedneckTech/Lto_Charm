@@ -13,6 +13,7 @@ pub const Error = error{
     EraseFailed,
     WriteFailed,
     ReadFailed,
+    SyncFailed,
 };
 
 pub const SlotStatus = struct { slot: u32, present: bool, barcode: ?[]u8 };
@@ -42,6 +43,7 @@ pub const TapeBackend = struct {
         readRecordAt: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, offset: u64) Error![]u8,
         capacityBytes: *const fn (ctx: *anyopaque) Error!u64,
         remainingBytes: *const fn (ctx: *anyopaque) Error!u64,
+        sync: *const fn (ctx: *anyopaque) Error!void,
     };
 
     pub fn inventory(self: TapeBackend, allocator: std.mem.Allocator) Error!Inventory {
@@ -76,5 +78,11 @@ pub const TapeBackend = struct {
 
     pub fn remainingBytes(self: TapeBackend) Error!u64 {
         return self.vtable.remainingBytes(self.ctx);
+    }
+
+    /// Flushes any buffered writes for the currently loaded cartridge and
+    /// makes them durable before the caller changes media or commits records.
+    pub fn sync(self: TapeBackend) Error!void {
+        return self.vtable.sync(self.ctx);
     }
 };

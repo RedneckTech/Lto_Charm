@@ -20,7 +20,7 @@
 - **Write:** data stages on ZFS; files are sealed to tape when closed/idle or when staging crosses its high watermark. Staging is freed only after the tape write and index commit succeed.
 - **Read:** staged files are served directly. Archived files are recalled to staging first, verified, then read; the clean recall copy is evicted after the last close (not a read cache).
 - **Edit:** an archived file is recalled, modified in staging, and sealed as a new version; the old version's chunks become dead.
-- **Delete/overwrite:** immediate to the user. Dead tape space is reclaimed by a background repack pass that copies live chunks compactly, commits the new locations, and then erases the old tape.
+- **Delete/overwrite:** immediate to the user. Dead tape space is reclaimed by a background repack pass that copies live chunks to an independent destination, verifies/syncs it, commits the new locations, and then erases the old tape; with no independent destination, live-data reclaim is deferred safely and source cleanup is resumable across restarts.
 
 ## Hardware and client support (Phase 1)
 

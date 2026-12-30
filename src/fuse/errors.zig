@@ -44,6 +44,7 @@ pub fn errnoFromError(err: anyerror) i32 {
         error.LoadFailed,
         error.WriteFailed,
         error.ReadFailed,
+        error.StagingDataMissing,
         error.ChecksumMismatch,
         error.InvalidMagic,
         error.UnsupportedVersion,

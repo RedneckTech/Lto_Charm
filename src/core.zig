@@ -24,6 +24,7 @@ const TapeInfo = tape_types.TapeInfo;
 const JobError = error{
     AlreadyExists,
     ChecksumMismatch,
+    Constraint,
     CorruptRecord,
     DriveEmpty,
     DriveOccupied,
@@ -50,15 +51,21 @@ const JobError = error{
     PathAlreadyExists,
     PayloadTooLarge,
     ReadFailed,
+    ReclaimDeferred,
     RecordNotFound,
     SchemaTooNew,
     SlotEmpty,
     Sqlite,
+    StagingDataMissing,
+    SyncFailed,
     TapeFull,
+    TapeHasLiveData,
+    TapeIdentityMismatch,
     TapeMissing,
     TapeNotFound,
     TapeNotReclaimable,
     TapeTooSmall,
+    TapeUnknownMedia,
     TapeUnavailable,
     TooLarge,
     Truncated,
@@ -66,7 +73,7 @@ const JobError = error{
     WriteFailed,
 };
 
-fn jobErrorFromName(name: []const u8) anyerror {
+pub fn jobErrorFromName(name: []const u8) anyerror {
     inline for (@typeInfo(JobError).error_set.error_names.?) |error_name| {
         if (std.mem.eql(u8, error_name, name)) return @field(anyerror, error_name);
     }
@@ -100,13 +107,14 @@ pub const Core = struct {
 
         var staging = try Staging.init(io, options.staging_root);
         errdefer staging.deinit();
+        try reconcileAfterRestart(gpa, &index, &staging, options.now_ns);
 
         var tape: ?TapeEngine = null;
         if (options.tape_backend) |backend| {
             var engine = TapeEngine.init(io, gpa, backend, options.tape_policy);
             _ = try tape_jobs.recoverInterrupted(&index, options.now_ns);
-            _ = try engine.recoverReclaiming(&index, options.now_ns);
             try engine.scanInventory(&index, options.now_ns);
+            _ = try engine.recoverReclaiming(&index, options.now_ns);
             tape = engine;
         }
 
@@ -134,7 +142,13 @@ pub const Core = struct {
         try self.refreshInventory(now_ns);
         const tape_id = (try engine.tapeIdByBarcode(&self.index, barcode)) orelse return error.TapeNotFound;
         const job_id = try self.requestJob(.tape_init, tape_id, now_ns);
-        try self.waitForJob(job_id, now_ns);
+        self.waitForJob(job_id, now_ns) catch |err| {
+            // If this command reports failure (for example because a
+            // higher-priority job failed first), it must not leave a queued
+            // destructive init job that maintenance could execute later.
+            tape_jobs.cancelPending(&self.index, job_id, now_ns, "Cancelled") catch {};
+            return err;
+        };
     }
 
     fn waitForJob(self: *Core, job_id: u64, now_ns: i64) !void {
@@ -169,7 +183,13 @@ pub const Core = struct {
     }
 
     fn drainPendingJobs(self: *Core, now_ns: i64) !void {
-        while (try self.runPendingJobs(now_ns, 64) > 0) {}
+        while (true) {
+            const ran = self.runPendingJobs(now_ns, 64) catch |err| {
+                if (err == error.ReclaimDeferred) continue;
+                return err;
+            };
+            if (ran == 0) break;
+        }
     }
 
     pub fn listTapes(self: *Core, allocator: std.mem.Allocator) ![]TapeInfo {
@@ -276,12 +296,14 @@ pub const Core = struct {
         };
 
         if (inode.nlink == 0) {
-            const dead_version_id = try namespace.finalizeUnlinkedInode(
+            const version_ids = try namespace.versionIdsForInode(&self.index, self.gpa, handle.inode_id);
+            defer self.gpa.free(version_ids);
+            _ = try namespace.finalizeUnlinkedInode(
                 &self.index,
                 handle.inode_id,
                 now_ns,
             );
-            if (dead_version_id) |version_id| try self.staging.remove(version_id);
+            for (version_ids) |version_id| try self.staging.remove(version_id);
             return;
         }
 
@@ -394,6 +416,51 @@ pub const Core = struct {
         return namespace.createFile(&self.index, parent_id, name, mode, uid, gid, now_ns);
     }
 
+    fn stagedBlobAuthoritative(self: *Core, version_id: u64, logical_size: u64) !void {
+        if (logical_size == 0) return;
+        const blob_size = try self.staging.size(version_id);
+        if (blob_size < logical_size) return error.StagingDataMissing;
+    }
+
+    fn maxExtentEnd(self: *Core, version_id: u64) !u64 {
+        var stmt = try self.index.db.prepare(
+            "SELECT COALESCE(MAX(logical_offset + length), 0) FROM extents WHERE version_id = ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(version_id));
+        if (!try stmt.step()) return error.Sqlite;
+        return @intCast(stmt.columnInt64(0));
+    }
+
+    /// Returns true when an archived clean recall blob is missing or shorter
+    /// than the data actually covered by its extents. A shorter blob covering
+    /// all extents (or a zero-extent all-zero/empty version) remains valid for
+    /// compatibility with older short recall copies.
+    fn cleanRecallNeedsRebuild(self: *Core, version_id: u64) !bool {
+        const max_end = try self.maxExtentEnd(version_id);
+        if (max_end == 0) return false;
+        const blob_size = try self.staging.size(version_id);
+        return blob_size < max_end;
+    }
+
+    fn invalidateCleanRecall(self: *Core, version_id: u64) !void {
+        try self.index.db.begin();
+        errdefer self.index.db.rollback();
+        try namespace.setStagedCopy(&self.index, version_id, false);
+        try self.index.db.commit();
+        try self.staging.remove(version_id);
+    }
+
+    fn ensureArchivedCleanCopy(self: *Core, version_id: u64, now_ns: i64) !void {
+        var info = try namespace.getVersionInfo(&self.index, version_id);
+        if (info.state != .archived) return;
+        if (info.staged_copy and try self.cleanRecallNeedsRebuild(version_id)) {
+            try self.invalidateCleanRecall(version_id);
+            info = try namespace.getVersionInfo(&self.index, version_id);
+        }
+        if (!info.staged_copy) try self.ensureRecalled(version_id, now_ns);
+    }
+
     pub fn readFile(
         self: *Core,
         inode_id: u64,
@@ -404,10 +471,8 @@ pub const Core = struct {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
         const version = try namespace.getVersionInfo(&self.index, target.version_id);
         switch (version.state) {
-            .archived => {
-                if (!version.staged_copy) try self.ensureRecalled(target.version_id, now_ns);
-            },
-            .staged => {},
+            .archived => try self.ensureArchivedCleanCopy(target.version_id, now_ns),
+            .staged => try self.stagedBlobAuthoritative(target.version_id, target.inode.size),
             .dead => return error.InvalidState,
         }
         if (offset >= target.inode.size) return 0;
@@ -416,7 +481,10 @@ pub const Core = struct {
         const n: usize = @intCast(@min(@as(u64, @intCast(buffer.len)), remaining));
         if (n == 0) return 0;
 
-        _ = try self.staging.readAt(target.version_id, offset, buffer[0..n]);
+        const got = try self.staging.readAt(target.version_id, offset, buffer[0..n]);
+        // Staged data must be complete; archived clean copies may be old short
+        // recalls with implied zero-filled trailing sparse regions.
+        if (version.state == .staged and got != n) return error.StagingDataMissing;
         try namespace.touchAccessTime(&self.index, inode_id, now_ns);
         return n;
     }
@@ -439,7 +507,7 @@ pub const Core = struct {
         switch (version.state) {
             .archived => {
                 const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
-                if (!version.staged_copy) try self.ensureRecalled(version_id, now_ns);
+                try self.ensureArchivedCleanCopy(version_id, now_ns);
                 version_id = try engine.promoteArchivedForEdit(
                     &self.index,
                     &self.staging,
@@ -447,9 +515,10 @@ pub const Core = struct {
                     now_ns,
                 );
             },
-            .staged => {},
+            .staged => try self.stagedBlobAuthoritative(version_id, target.inode.size),
             .dead => return error.InvalidState,
         }
+        try self.stagedBlobAuthoritative(version_id, target.inode.size);
 
         try self.staging.writeAt(version_id, offset, bytes);
         const new_size = @max(target.inode.size, offset + len);
@@ -466,7 +535,7 @@ pub const Core = struct {
         switch (version.state) {
             .archived => {
                 const engine = if (self.tape) |*e| e else return error.NoTapeBackend;
-                if (!version.staged_copy) try self.ensureRecalled(version_id, now_ns);
+                try self.ensureArchivedCleanCopy(version_id, now_ns);
                 version_id = try engine.promoteArchivedForEdit(
                     &self.index,
                     &self.staging,
@@ -474,9 +543,10 @@ pub const Core = struct {
                     now_ns,
                 );
             },
-            .staged => {},
+            .staged => try self.stagedBlobAuthoritative(version_id, target.inode.size),
             .dead => return error.InvalidState,
         }
+        try self.stagedBlobAuthoritative(version_id, target.inode.size);
 
         try self.staging.truncate(version_id, size);
         try namespace.setFileSize(&self.index, inode_id, version_id, size, now_ns);
@@ -516,6 +586,10 @@ pub const Core = struct {
 
     pub fn fsyncFile(self: *Core, inode_id: u64) !void {
         const target = try namespace.requireFileTarget(&self.index, inode_id);
+        const version = try namespace.getVersionInfo(&self.index, target.version_id);
+        if (version.state == .staged) {
+            try self.stagedBlobAuthoritative(target.version_id, target.inode.size);
+        }
         try self.staging.sync(target.version_id);
     }
 
@@ -543,6 +617,37 @@ pub const Core = struct {
         return namespace.utimens(&self.index, inode_id, atime_ns, mtime_ns, now_ns);
     }
 };
+
+/// Reconciles state after an unclean process exit: zero-link inodes are
+/// finalized and their blobs removed, disposable clean recall copies are
+/// evicted, while linked staged versions and unknown/scratch staging files are
+/// left untouched.
+fn reconcileAfterRestart(
+    gpa: std.mem.Allocator,
+    index: *Index,
+    staging: *Staging,
+    now_ns: i64,
+) !void {
+    const zero_ids = try namespace.zeroLinkInodeIds(index, gpa);
+    defer gpa.free(zero_ids);
+    for (zero_ids) |inode_id| {
+        const version_ids = try namespace.versionIdsForInode(index, gpa, inode_id);
+        defer gpa.free(version_ids);
+        _ = try namespace.finalizeUnlinkedInode(index, inode_id, now_ns);
+        for (version_ids) |version_id| try staging.remove(version_id);
+    }
+
+    const clean_ids = try namespace.cleanRecallVersionIds(index, gpa);
+    defer gpa.free(clean_ids);
+    if (clean_ids.len == 0) return;
+    try index.db.begin();
+    errdefer index.db.rollback();
+    for (clean_ids) |version_id| {
+        try namespace.setStagedCopy(index, version_id, false);
+    }
+    try index.db.commit();
+    for (clean_ids) |version_id| try staging.remove(version_id);
+}
 
 pub const HandleInfo = struct { id: u64, inode_id: u64, flags: u32 };
 
@@ -2016,6 +2121,10 @@ test "core: reopen recovers tapes left in reclaiming state to needs_reclaim" {
         defer core.close();
 
         try core.initializeTape("T1", 1_000);
+        const live = try core.createFile(ROOT_ID, "live", 0o644, 1000, 1000, 1_001);
+        _ = try core.writeFile(live.id, 0, "abcdef", 1_001);
+        _ = try core.requestJob(.seal_pressure, null, 1_100);
+        try std.testing.expectEqual(@as(usize, 1), try core.runPendingJobs(1_100, 10));
         try core.index.db.exec("UPDATE tapes SET state = 6 WHERE barcode = 'T1'");
     }
     {
@@ -2040,6 +2149,521 @@ test "core: reopen recovers tapes left in reclaiming state to needs_reclaim" {
         try std.testing.expectEqual(tape_types.TapeState.needs_reclaim, infos[0].state);
         try std.testing.expectEqual(@as(?u32, 1), infos[0].slot);
         try std.testing.expectEqual(@as(i64, 2_000), infos[0].updated_ns);
+    }
+}
+
+test "core: committed reclaim cleanup resumes across two restarts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    const capacity: u64 = 1_000_000;
+    const policy: TapePolicy = .{ .chunk_target_bytes = 1024, .staging_low_watermark_bytes = 0 };
+
+    // Session 1: reclaim commits new mappings on T2, then fails erasing T1.
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = capacity });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+        try core.initializeTape("T1", 1_100);
+        try core.initializeTape("T2", 1_100);
+        const a = try core.createFile(ROOT_ID, "a", 0o644, 1000, 1000, 1_200);
+        _ = try core.writeFile(a.id, 0, "AAAA", 1_200);
+        const b = try core.createFile(ROOT_ID, "b", 0o644, 1000, 1000, 1_200);
+        _ = try core.writeFile(b.id, 0, "BBBB", 1_200);
+        _ = try core.requestJob(.seal_pressure, null, 1_300);
+        try std.testing.expectEqual(@as(usize, 1), try core.runPendingJobs(1_300, 10));
+        try core.unlink(ROOT_ID, "b", 1_400);
+        try core.index.db.exec("UPDATE tapes SET state = 4 WHERE barcode = 'T1'");
+        emu.failNextErases(1);
+        _ = try core.requestJob(.reclaim, 1, 1_500);
+        try std.testing.expectError(error.EraseFailed, core.runPendingJobs(1_500, 10));
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(tape_types.TapeState.reclaiming, infos[0].state);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+    }
+
+    // Session 2: cleanup starts during open but sync fails, leaving T1 reclaiming.
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = capacity });
+        defer emu.deinit();
+        emu.failNextSyncs(1);
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(tape_types.TapeState.reclaiming, infos[0].state);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+
+        const a_id = try core.lookup(ROOT_ID, "a");
+        var buf: [4]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 4), try core.readFile(a_id, 0, &buf, 2_100));
+        try std.testing.expectEqualStrings("AAAA", &buf);
+        try core.evictCleanRecall(a_id);
+    }
+
+    // Session 3: the second restart finishes cleanup and data remains readable.
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = capacity });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 3_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(tape_types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 1), infos[0].next_seq);
+        try std.testing.expectEqual(tape_types.TapeState.active, infos[1].state);
+
+        const a_id = try core.lookup(ROOT_ID, "a");
+        var buf: [4]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 4), try core.readFile(a_id, 0, &buf, 3_100));
+        try std.testing.expectEqualStrings("AAAA", &buf);
+    }
+}
+
+test "core: failed queued init is cancelled and never erased by maintenance or restart" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+    const slots = [_]?[]const u8{"T1"};
+
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = 1_000_000 });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emu.backend(),
+        });
+        defer core.close();
+
+        const f = try core.createFile(ROOT_ID, "staged", 0o644, 1000, 1000, 1_100);
+        _ = try core.writeFile(f.id, 0, "data", 1_100);
+        _ = try core.requestJob(.seal_pressure, null, 1_200);
+        emu.resetCounters();
+        // Higher-priority seal fails with NoUsableTape before tape_init runs.
+        try std.testing.expectError(error.NoUsableTape, core.initializeTape("T1", 1_300));
+        try std.testing.expectEqual(@as(u64, 0), emu.erase_calls);
+        try std.testing.expectEqual(@as(usize, 0), try tape_jobs.pendingCount(&core.index));
+        {
+            var stmt = try core.index.db.prepare(
+                "SELECT state, last_error FROM jobs WHERE kind = ?1",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt64(1, @intCast(@backingInt(tape_types.JobKind.tape_init)));
+            try std.testing.expectEqual(true, try stmt.step());
+            try std.testing.expectEqual(@as(i64, @intCast(@backingInt(tape_types.JobState.failed))), stmt.columnInt64(0));
+            try std.testing.expectEqualStrings("Cancelled", stmt.columnText(1));
+        }
+        _ = try core.requestJob(.seal_pressure, null, 1_400);
+        try std.testing.expectError(error.NoUsableTape, core.runMaintenance(1_400));
+        try std.testing.expectEqual(@as(u64, 0), emu.erase_calls);
+        {
+            const infos = try core.listTapes(alloc);
+            defer core.freeTapeInfos(alloc, infos);
+            try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+        }
+    }
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = 1_000_000 });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000,
+            .tape_backend = emu.backend(),
+        });
+        defer core.close();
+        try std.testing.expectEqual(@as(usize, 0), try tape_jobs.pendingCount(&core.index));
+        try core.runMaintenance(2_100);
+        try std.testing.expectEqual(@as(u64, 0), emu.erase_calls);
+        const infos = try core.listTapes(alloc);
+        defer core.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(tape_types.TapeState.unformatted, infos[0].state);
+    }
+}
+
+test "staging integrity: short or missing staged blobs fail closed" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 1_000_000, .{
+        .chunk_target_bytes = 4096,
+        .staging_low_watermark_bytes = 0,
+        .seal_idle_ns = 0,
+    });
+    defer env.deinit();
+    try env.core.initializeTape("T1", 1_100);
+    const f = try env.core.createFile(ROOT_ID, "f", 0o644, 1000, 1000, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "abcdef", 1_200);
+    const vid = f.current_version_id.?;
+
+    // Truncated authoritative tail.
+    try env.core.staging.truncate(vid, 2);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.StagingDataMissing, env.core.readFile(f.id, 0, &buf, 1_300));
+    try std.testing.expectError(error.StagingDataMissing, env.core.writeFile(f.id, 0, "X", 1_400));
+    try std.testing.expectEqual(@as(u64, 2), try env.core.staging.size(vid));
+    try std.testing.expectError(error.StagingDataMissing, env.core.truncate(f.id, 10, 1_500));
+    try std.testing.expectError(error.StagingDataMissing, env.core.fsyncFile(f.id));
+    _ = try env.core.requestJob(.seal_pressure, null, 1_600);
+    try std.testing.expectError(error.StagingDataMissing, env.core.runPendingJobs(1_600, 10));
+    try std.testing.expectEqual(VersionState.staged, (try namespace.getVersionInfo(&env.core.index, vid)).state);
+    try std.testing.expect((try namespace.getVersionInfo(&env.core.index, vid)).staged_copy);
+    try std.testing.expectEqual(@as(i64, 0), try testVersionExtentCount(&env.core, vid));
+
+    // Deleted authoritative blob.
+    try env.core.staging.remove(vid);
+    try std.testing.expectError(error.StagingDataMissing, env.core.readFile(f.id, 0, &buf, 1_700));
+    try std.testing.expectError(error.StagingDataMissing, env.core.writeFile(f.id, 0, "Y", 1_700));
+    try std.testing.expectError(error.StagingDataMissing, env.core.fsyncFile(f.id));
+    _ = try env.core.requestJob(.seal_idle, null, 1_800);
+    try std.testing.expectError(error.StagingDataMissing, env.core.runPendingJobs(1_800, 10));
+    try std.testing.expectEqual(VersionState.staged, (try namespace.getVersionInfo(&env.core.index, vid)).state);
+    try std.testing.expectEqual(@as(i64, 0), try testVersionExtentCount(&env.core, vid));
+}
+
+test "staging integrity: sparse tails, all-zero, and empty files reconstruct fully" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 1_000_000, .{
+        .chunk_target_bytes = 4096,
+        .staging_low_watermark_bytes = 0,
+        .seal_idle_ns = 0,
+    });
+    defer env.deinit();
+    try env.core.initializeTape("T1", 1_100);
+    const now: i64 = 1_200;
+
+    // Trailing sparse zeros materialize to full logical size on new recall.
+    const sparse = try env.core.createFile(ROOT_ID, "sparse", 0o644, 1000, 1000, now);
+    _ = try env.core.writeFile(sparse.id, 0, "abc", now);
+    try env.core.truncate(sparse.id, 5000, now);
+    _ = try env.core.requestJob(.seal_pressure, null, now + 100);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.runPendingJobs(now + 100, 10));
+    const svid = sparse.current_version_id.?;
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(svid));
+    var buf: [100]u8 = @splat(0xff);
+    try std.testing.expectEqual(@as(usize, 100), try env.core.readFile(sparse.id, 4500, &buf, now + 200));
+    for (buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(@as(u64, 5000), try env.core.staging.size(svid));
+
+    // Old short clean recall (covers extents, omits trailing sparse zeros) works.
+    try env.core.evictCleanRecall(sparse.id);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(svid));
+    // The single 4 KiB scan block covering "abc" is an extent; an old short
+    // recall copied that extent but omitted the trailing sparse 904 bytes.
+    try env.core.staging.truncate(svid, 4096);
+    try env.core.staging.writeAt(svid, 0, "abc");
+    {
+        var stmt = try env.core.index.db.prepare("UPDATE versions SET staged_copy = 1 WHERE id = ?1");
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(svid));
+        if (try stmt.step()) return error.Sqlite;
+    }
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 100), try env.core.readFile(sparse.id, 4500, &buf, now + 300));
+    for (buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(@as(u64, 4096), try env.core.staging.size(svid));
+
+    // Editing the old short copy materializes full size before promoting.
+    try std.testing.expectEqual(@as(usize, 1), try env.core.writeFile(sparse.id, 4000, "Z", now + 400));
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 100), try env.core.readFile(sparse.id, 4000, &buf, now + 401));
+    try std.testing.expectEqual(@as(u8, 'Z'), buf[0]);
+    try std.testing.expectEqual(@as(usize, 100), try env.core.readFile(sparse.id, 4500, &buf, now + 402));
+    for (buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(@as(u64, 5000), try env.core.staging.size((try env.core.getattr(sparse.id)).current_version_id.?));
+
+    // All-zero archived file: zero extents alone are not corruption; fresh
+    // recall still writes a full-size zero blob.
+    const zero_file = try env.core.createFile(ROOT_ID, "zero", 0o644, 1000, 1000, now + 500);
+    const zeros: [8192]u8 = @splat(0);
+    _ = try env.core.writeFile(zero_file.id, 0, &zeros, now + 500);
+    _ = try env.core.requestJob(.seal_pressure, null, now + 600);
+    _ = try env.core.runPendingJobs(now + 600, 10);
+    const zvid = zero_file.current_version_id.?;
+    try std.testing.expectEqual(VersionState.archived, (try namespace.getVersionInfo(&env.core.index, zvid)).state);
+    try std.testing.expectEqual(@as(i64, 0), try testVersionExtentCount(&env.core, zvid));
+    try env.core.evictCleanRecall(zero_file.id);
+    try std.testing.expectEqual(@as(usize, 1), try env.core.readFile(zero_file.id, 0, buf[0..1], now + 700));
+    try std.testing.expectEqual(@as(u8, 0), buf[0]);
+    try std.testing.expectEqual(@as(u64, 8192), try env.core.staging.size(zvid));
+    // Stale staged_copy flag with a missing blob on a zero-extent version stays
+    // readable as zeros (compatible old clean recall, not corruption).
+    try env.core.evictCleanRecall(zero_file.id);
+    {
+        var stmt = try env.core.index.db.prepare("UPDATE versions SET staged_copy = 1 WHERE id = ?1");
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(zvid));
+        if (try stmt.step()) return error.Sqlite;
+    }
+    @memset(&buf, 0xff);
+    try std.testing.expectEqual(@as(usize, 100), try env.core.readFile(zero_file.id, 100, &buf, now + 800));
+    for (buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    // Empty file archives and recalls with size 0 and no blob.
+    const empty = try env.core.createFile(ROOT_ID, "empty", 0o644, 1000, 1000, now + 900);
+    _ = try env.core.requestJob(.seal_idle, null, now + 1000);
+    _ = try env.core.runPendingJobs(now + 1000, 10);
+    const evid = empty.current_version_id.?;
+    try std.testing.expectEqual(VersionState.archived, (try namespace.getVersionInfo(&env.core.index, evid)).state);
+    try env.core.evictCleanRecall(empty.id);
+    try std.testing.expectEqual(@as(usize, 0), try env.core.readFile(empty.id, 0, &buf, now + 1100));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(evid));
+}
+
+test "staging integrity: stale clean copies rebuild from tape and partial edits are safe" {
+    const slots = [_]?[]const u8{"T1"};
+    var env = try TapeEnv.init(1_000, &slots, 1_000_000, .{
+        .chunk_target_bytes = 4096,
+        .staging_low_watermark_bytes = 0,
+    });
+    defer env.deinit();
+    try env.core.initializeTape("T1", 1_100);
+    const f = try env.core.createFile(ROOT_ID, "hello", 0o644, 1000, 1000, 1_200);
+    _ = try env.core.writeFile(f.id, 0, "hello", 1_200);
+    _ = try env.core.requestJob(.seal_pressure, null, 1_300);
+    _ = try env.core.runPendingJobs(1_300, 10);
+    const vid = f.current_version_id.?;
+
+    // Stale staged_copy flag with a missing blob rebuilds from tape.
+    try env.core.index.db.exec("UPDATE versions SET staged_copy = 1");
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 1_400));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+
+    // Truncated disposable clean copy also rebuilds from tape.
+    try env.core.staging.truncate(vid, 2);
+    try std.testing.expectEqual(@as(usize, 5), try env.core.readFile(f.id, 0, &buf, 1_500));
+    try std.testing.expectEqualStrings("hello", buf[0..5]);
+    try std.testing.expectEqual(@as(u64, 5), try env.core.staging.size(vid));
+
+    // Partial edit / write on a damaged staged version is refused untouched.
+    const staged = try env.core.createFile(ROOT_ID, "staged", 0o644, 1000, 1000, 1_600);
+    _ = try env.core.writeFile(staged.id, 0, "abcdef", 1_600);
+    const svid = staged.current_version_id.?;
+    try env.core.staging.truncate(svid, 3);
+    try std.testing.expectError(error.StagingDataMissing, env.core.writeFile(staged.id, 1, "ZZ", 1_700));
+    try std.testing.expectEqual(@as(u64, 3), try env.core.staging.size(svid));
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try env.core.staging.readAt(svid, 0, &small));
+    try std.testing.expectEqualStrings("abc", small[0..3]);
+}
+
+test "core: restart reconciles zero-link inodes, hard links, dirty data and scratch" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+
+    var gone_inode: u64 = 0;
+    var gone_vid: u64 = 0;
+    var overwritten_inode: u64 = 0;
+    var overwritten_vid: u64 = 0;
+    var dirty_inode: u64 = 0;
+    var dirty_vid: u64 = 0;
+
+    {
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+        });
+        defer core.close();
+
+        // Unlink while open -> nlink 0, then process "crashes" with handle open.
+        const gone = try core.createFile(ROOT_ID, "gone", 0o644, 1000, 1000, 1_100);
+        _ = try core.writeFile(gone.id, 0, "gone", 1_100);
+        gone_inode = gone.id;
+        gone_vid = gone.current_version_id.?;
+        _ = try core.openHandle(gone.id, 0);
+        try core.unlink(ROOT_ID, "gone", 1_200);
+
+        // Rename over an open target -> target inode nlink 0.
+        const old = try core.createFile(ROOT_ID, "old", 0o644, 1000, 1000, 1_100);
+        _ = try core.writeFile(old.id, 0, "old", 1_100);
+        overwritten_inode = old.id;
+        overwritten_vid = old.current_version_id.?;
+        const new_file = try core.createFile(ROOT_ID, "new", 0o644, 1000, 1000, 1_100);
+        _ = try core.writeFile(new_file.id, 0, "new", 1_100);
+        _ = try core.openHandle(old.id, 0);
+        try core.rename(ROOT_ID, "new", ROOT_ID, "old", 1_300);
+
+        // Surviving hard link with dirty staged data.
+        const dirty = try core.createFile(ROOT_ID, "dirty", 0o644, 1000, 1000, 1_100);
+        _ = try core.writeFile(dirty.id, 0, "dirty", 1_100);
+        dirty_inode = dirty.id;
+        dirty_vid = dirty.current_version_id.?;
+        try core.link(ROOT_ID, "linked2", dirty.id, 1_100);
+        _ = try core.openHandle(dirty.id, 0);
+        try core.unlink(ROOT_ID, "dirty", 1_400);
+
+        // A recovery scratch blob that must not be touched.
+        try core.staging.writeAt((@as(u64, 1) << 63) + 1, 0, "scratch");
+    }
+
+    // First reopen reconciles and second reopen confirms idempotence.
+    for (0..2) |round| {
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000 + @as(i64, @intCast(round)) * 1_000,
+        });
+        defer core.close();
+
+        var handle_count = try core.index.db.prepare("SELECT COUNT(*) FROM open_handles");
+        defer handle_count.finalize();
+        try std.testing.expectEqual(true, try handle_count.step());
+        try std.testing.expectEqual(@as(i64, 0), handle_count.columnInt64(0));
+
+        // Zero-link inodes are finalized and their blobs removed.
+        try std.testing.expectError(error.NotFound, core.getattr(gone_inode));
+        try std.testing.expectError(error.NotFound, core.getattr(overwritten_inode));
+        try std.testing.expectEqual(@as(u64, 0), try core.staging.size(gone_vid));
+        try std.testing.expectEqual(@as(u64, 0), try core.staging.size(overwritten_vid));
+        {
+            const g = try namespace.getVersionInfo(&core.index, gone_vid);
+            try std.testing.expectEqual(VersionState.dead, g.state);
+            try std.testing.expect(!g.staged_copy);
+        }
+
+        // Surviving hard link keeps its dirty staged data.
+        const linked_id = try core.lookup(ROOT_ID, "linked2");
+        try std.testing.expectEqual(dirty_inode, linked_id);
+        try std.testing.expectError(error.NotFound, core.lookup(ROOT_ID, "dirty"));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 5), try core.readFile(linked_id, 0, &buf, 2_500));
+        try std.testing.expectEqualStrings("dirty", buf[0..5]);
+        try std.testing.expectEqual(@as(u64, 5), try core.staging.size(dirty_vid));
+        try std.testing.expect((try namespace.getVersionInfo(&core.index, dirty_vid)).staged_copy);
+
+        // Rename survivor keeps new data; recovery scratch preserved.
+        const final_id = try core.lookup(ROOT_ID, "old");
+        try std.testing.expectEqual(@as(usize, 3), try core.readFile(final_id, 0, &buf, 2_500));
+        try std.testing.expectEqualStrings("new", buf[0..3]);
+        try std.testing.expectEqual(@as(u64, 7), try core.staging.size((@as(u64, 1) << 63) + 1));
+        var scratch: [7]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 7), try core.staging.readAt((@as(u64, 1) << 63) + 1, 0, &scratch));
+        try std.testing.expectEqualStrings("scratch", &scratch);
+    }
+}
+
+test "core: restart evicts disposable clean recalls but keeps dirty staged data" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index_path = try test_support.tmpPath(alloc, &tmp, "index.db");
+    defer alloc.free(index_path);
+    const staging_root = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_root);
+    const library_root = try test_support.tmpPath(alloc, &tmp, "library");
+    defer alloc.free(library_root);
+    const slots = [_]?[]const u8{"T1"};
+    const policy: TapePolicy = .{ .chunk_target_bytes = 1024, .staging_low_watermark_bytes = 0 };
+    var archived_vid: u64 = 0;
+    var dirty_vid: u64 = 0;
+
+    {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = 1_000_000 });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 1_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+        try core.initializeTape("T1", 1_100);
+        const archived = try core.createFile(ROOT_ID, "archived", 0o644, 1000, 1000, 1_200);
+        _ = try core.writeFile(archived.id, 0, "archive", 1_200);
+        archived_vid = archived.current_version_id.?;
+        _ = try core.requestJob(.seal_pressure, null, 1_300);
+        _ = try core.runPendingJobs(1_300, 10);
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 7), try core.readFile(archived.id, 0, &buf, 1_400));
+        try std.testing.expectEqualStrings("archive", buf[0..7]);
+        try std.testing.expect((try namespace.getVersionInfo(&core.index, archived_vid)).staged_copy);
+        try std.testing.expectEqual(@as(u64, 7), try core.staging.size(archived_vid));
+        const dirty = try core.createFile(ROOT_ID, "dirty", 0o644, 1000, 1000, 1_500);
+        _ = try core.writeFile(dirty.id, 0, "dirty", 1_500);
+        dirty_vid = dirty.current_version_id.?;
+        try core.staging.writeAt((@as(u64, 1) << 63) + 9, 0, "scratch");
+    }
+
+    for (0..2) |round| {
+        const emu = try alloc.create(Emulator);
+        defer alloc.destroy(emu);
+        emu.* = try Emulator.init(std.testing.io, alloc, library_root, .{ .slots = &slots, .tape_capacity_bytes = 1_000_000 });
+        defer emu.deinit();
+        var core = try Core.open(std.testing.io, alloc, .{
+            .index_path = index_path,
+            .staging_root = staging_root,
+            .now_ns = 2_000 + @as(i64, @intCast(round)) * 1_000,
+            .tape_backend = emu.backend(),
+            .tape_policy = policy,
+        });
+        defer core.close();
+        try std.testing.expect(!(try namespace.getVersionInfo(&core.index, archived_vid)).staged_copy);
+        try std.testing.expectEqual(@as(u64, 0), try core.staging.size(archived_vid));
+        try std.testing.expect((try namespace.getVersionInfo(&core.index, dirty_vid)).staged_copy);
+        try std.testing.expectEqual(@as(u64, 5), try core.staging.size(dirty_vid));
+        try std.testing.expectEqual(@as(u64, 7), try core.staging.size((@as(u64, 1) << 63) + 9));
+        const archived_id = try core.lookup(ROOT_ID, "archived");
+        const dirty_id = try core.lookup(ROOT_ID, "dirty");
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 7), try core.readFile(archived_id, 0, &buf, 2_500));
+        try std.testing.expectEqualStrings("archive", buf[0..7]);
+        try std.testing.expectEqual(@as(usize, 5), try core.readFile(dirty_id, 0, &buf, 2_500));
+        try std.testing.expectEqualStrings("dirty", buf[0..5]);
     }
 }
 

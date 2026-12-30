@@ -99,6 +99,9 @@ pub const FakeLibrary = struct {
     fail_next_move: bool = false,
     fail_next_read_element: bool = false,
     fail_log_sense: bool = false,
+    fail_next_read_medium: bool = false,
+    write_filemarks_calls: usize = 0,
+    invalid_write_filemarks_calls: usize = 0,
 
     model: FakeModel,
     addresses: Addresses,
@@ -223,6 +226,7 @@ pub const FakeLibrary = struct {
         }
         switch (cmd.cdb[0]) {
             0x0A => try self.driveWrite6(cmd, result),
+            0x10 => self.driveWriteFilemarks6(cmd, result),
             0x08 => self.driveRead6(cmd, result),
             0x2B => self.driveLocate10(cmd, result),
             0x11 => self.driveSpace6(cmd, result),
@@ -259,31 +263,79 @@ pub const FakeLibrary = struct {
         result.residual = 0;
     }
 
+    fn driveWriteFilemarks6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
+        const immediate = (cmd.cdb[1] & 0x01) != 0;
+        const count = readU24(cmd.cdb[2..5]);
+        if (immediate or count != 0) {
+            self.invalid_write_filemarks_calls += 1;
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        // count 0 + IMMED=0 synchronizes buffered data and writes no filemark;
+        // logical position and stored blocks are unchanged.
+        self.write_filemarks_calls += 1;
+        result.status = transport.Status.good;
+        result.residual = 0;
+        result.sense_len = 0;
+    }
+
     fn driveRead6(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {
         const requested: usize = @intCast(readU24(cmd.cdb[2..5]));
         const available = @min(requested, cmd.data.len);
+        const sili = (cmd.cdb[1] & 0x02) != 0;
+        const fixed = (cmd.cdb[1] & 0x01) != 0;
+        if (fixed) {
+            setCheckCondition(result, 0x05, 0x24, 0);
+            return;
+        }
+        if (self.fail_next_read_medium) {
+            self.fail_next_read_medium = false;
+            setCheckCondition(result, 0x03, 0x11, 0x00);
+            return;
+        }
         const blocks = self.loadedBlocks();
         if (self.position >= blocks.items.len) {
             setCheckCondition(result, 0x08, 0x00, 0x05);
             return;
         }
         const block = blocks.items[self.position];
-        if (block.len > available) {
+        const copy_len = @min(available, block.len);
+        if (copy_len > 0) @memcpy(cmd.data[0..copy_len], block[0..copy_len]);
+        self.position += 1;
+
+        // Variable-block READ(6): residual is requested - actual block length.
+        // A negative residual reports an overlength block.
+        const residual: i64 = @as(i64, @intCast(requested)) - @as(i64, @intCast(block.len));
+        if (sili) {
+            // Table 17: FIXED=0, SILI=1 permits underlength and (with mode
+            // block length 0) overlength responses as GOOD status; actual
+            // length is checked via the residual.
             result.* = .{};
-            result.status = transport.Status.check_condition;
-            result.sense[0] = 0xF0;
-            result.sense[2] = 0x20;
-            const diff: u32 = @intCast(@min(block.len - available, std.math.maxInt(u32)));
-            std.mem.writeInt(u32, result.sense[3..7], diff, .big);
-            result.sense_len = 18;
-            result.residual = @as(i32, @intCast(available)) - @as(i32, @intCast(block.len));
+            result.status = transport.Status.good;
+            result.residual = @intCast(std.math.clamp(residual, std.math.minInt(i32), std.math.maxInt(i32)));
+            result.sense_len = 0;
             return;
         }
-        if (block.len > 0) @memcpy(cmd.data[0..block.len], block);
-        result.status = transport.Status.good;
-        result.residual = @intCast(cmd.data.len - block.len);
-        result.sense_len = 0;
-        self.position += 1;
+        if (block.len == requested) {
+            result.* = .{};
+            result.status = transport.Status.good;
+            result.residual = 0;
+            return;
+        }
+        // FIXED=0, SILI=0 incorrect length: CHECK CONDITION with ILI and
+        // INFORMATION (0/0000), position after the block.
+        result.* = .{};
+        result.status = transport.Status.check_condition;
+        result.sense[0] = 0xF0;
+        result.sense[2] = 0x20;
+        if (residual >= 0) {
+            std.mem.writeInt(u32, result.sense[3..7], @intCast(@min(residual, std.math.maxInt(u32))), .big);
+        } else {
+            const magnitude: u32 = @intCast(@min(-residual, std.math.maxInt(u32)));
+            std.mem.writeInt(u32, result.sense[3..7], 0 -% magnitude, .big);
+        }
+        result.sense_len = 18;
+        result.residual = @intCast(std.math.clamp(residual, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
     fn driveLocate10(self: *FakeLibrary, cmd: *const transport.Command, result: *transport.Result) void {

@@ -175,19 +175,48 @@ pub fn pendingCount(idx: *Index) !usize {
     return @intCast(stmt.columnInt64(0));
 }
 
+/// Cancels a pending or running job so it cannot execute after a caller has
+/// already reported failure to its client.
+pub fn cancelPending(idx: *Index, job_id: u64, now_ns: i64, message: []const u8) !void {
+    var stmt = try idx.db.prepare(
+        "UPDATE jobs SET state = 4, last_error = ?3, updated_ns = ?2 WHERE id = ?1 AND state IN (1, 2)",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, @intCast(job_id));
+    try stmt.bindInt64(2, now_ns);
+    try stmt.bindText(3, message);
+    if (try stmt.step()) return error.Sqlite;
+}
+
 pub fn recoverInterrupted(idx: *Index, now_ns: i64) !usize {
     const db = &idx.db;
     try db.begin();
     errdefer db.rollback();
 
     var changed: i64 = 0;
+    // Never blindly replay interrupted destructive jobs. Pending or running
+    // tape init/reclaim work is failed closed; operators can reissue it, and
+    // reclaim cleanup is resumed separately by TapeEngine.recoverReclaiming.
+    {
+        var stmt = try db.prepare(
+            \\UPDATE jobs
+            \\SET state = 4, last_error = 'Interrupted', updated_ns = ?1
+            \\WHERE state IN (1, 2) AND kind IN (?2, ?3)
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, now_ns);
+        try stmt.bindInt64(2, @intCast(@backingInt(types.JobKind.reclaim)));
+        try stmt.bindInt64(3, @intCast(@backingInt(types.JobKind.tape_init)));
+        if (try stmt.step()) return error.Sqlite;
+        changed = db.changes();
+    }
     {
         var stmt = try db.prepare("UPDATE jobs SET state = 1, updated_ns = ?1 WHERE state = 2");
         defer stmt.finalize();
 
         try stmt.bindInt64(1, now_ns);
         if (try stmt.step()) return error.Sqlite;
-        changed = db.changes();
+        changed += db.changes();
     }
 
     try db.commit();
@@ -325,6 +354,46 @@ test "jobs: takeNext, complete, fail, getState, pendingCount" {
     try row.bindInt64(1, @intCast(b));
     try std.testing.expectEqual(true, try row.step());
     try std.testing.expectEqualStrings("disk full", row.columnText(0));
+}
+
+test "jobs: interrupted destructive jobs fail closed instead of replaying" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try test_support.tmpPath(alloc, &tmp, "jobs_destructive.db");
+    defer alloc.free(path);
+
+    var idx = try Index.open(alloc, .{ .path = path, .now_ns = 1_000 });
+    defer idx.close();
+
+    const running_init = try enqueue(&idx, .tape_init, 1, 1_000);
+    const pending_init = try enqueue(&idx, .tape_init, 2, 1_000);
+    const running_reclaim = try enqueue(&idx, .reclaim, 3, 1_000);
+    const pending_reclaim = try enqueue(&idx, .reclaim, 4, 1_000);
+    const running_seal = try enqueue(&idx, .seal_pressure, null, 1_000);
+    const pending_recall = try enqueue(&idx, .recall, 5, 1_000);
+
+    // Mark one of each kind running.
+    try idx.db.exec("UPDATE jobs SET state = 2 WHERE id IN (1, 3, 5, 6)");
+
+    const changed = try recoverInterrupted(&idx, 2_000);
+    // Four destructive jobs fail closed; two non-destructive running jobs resume.
+    try std.testing.expectEqual(@as(usize, 6), changed);
+    try std.testing.expectEqual(types.JobState.failed, try getState(&idx, running_init));
+    try std.testing.expectEqual(types.JobState.failed, try getState(&idx, pending_init));
+    try std.testing.expectEqual(types.JobState.failed, try getState(&idx, running_reclaim));
+    try std.testing.expectEqual(types.JobState.failed, try getState(&idx, pending_reclaim));
+    try std.testing.expectEqual(types.JobState.pending, try getState(&idx, running_seal));
+    try std.testing.expectEqual(types.JobState.pending, try getState(&idx, pending_recall));
+    {
+        var stmt = try idx.db.prepare("SELECT last_error FROM jobs WHERE id = ?1");
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(running_init));
+        try std.testing.expectEqual(true, try stmt.step());
+        try std.testing.expectEqualStrings("Interrupted", stmt.columnText(0));
+    }
+    // A subsequent recovery is a no-op.
+    try std.testing.expectEqual(@as(usize, 0), try recoverInterrupted(&idx, 2_100));
 }
 
 test "jobs: persistence and interrupted-job recovery across reopen" {

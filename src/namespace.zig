@@ -720,6 +720,54 @@ pub fn readlink(
     return try allocator.dupe(u8, stmt.columnBlob(1));
 }
 
+/// Returns all version ids owned by an inode so callers can clean staging
+/// blobs after finalizing a zero-link inode.
+pub fn versionIdsForInode(
+    idx: *Index,
+    allocator: std.mem.Allocator,
+    inode_id: u64,
+) ![]u64 {
+    var ids: std.ArrayList(u64) = .empty;
+    errdefer ids.deinit(allocator);
+    var stmt = try idx.db.prepare("SELECT id FROM versions WHERE inode_id = ?1 ORDER BY id ASC");
+    defer stmt.finalize();
+    try stmt.bindInt64(1, try toSqlId(inode_id));
+    while (try stmt.step()) {
+        try ids.append(allocator, @intCast(stmt.columnInt64(0)));
+    }
+    return try ids.toOwnedSlice(allocator);
+}
+
+/// Inodes left with no directory links by a prior process (unlink/rename
+/// while open), to be finalized on restart after stale handles are cleared.
+pub fn zeroLinkInodeIds(idx: *Index, allocator: std.mem.Allocator) ![]u64 {
+    var ids: std.ArrayList(u64) = .empty;
+    errdefer ids.deinit(allocator);
+    var stmt = try idx.db.prepare(
+        "SELECT id FROM inodes WHERE nlink = 0 AND kind = 1 ORDER BY id ASC",
+    );
+    defer stmt.finalize();
+    while (try stmt.step()) {
+        try ids.append(allocator, @intCast(stmt.columnInt64(0)));
+    }
+    return try ids.toOwnedSlice(allocator);
+}
+
+/// Archived versions with disposable clean recall copies. Staged versions
+/// (dirty authoritative data) are deliberately excluded.
+pub fn cleanRecallVersionIds(idx: *Index, allocator: std.mem.Allocator) ![]u64 {
+    var ids: std.ArrayList(u64) = .empty;
+    errdefer ids.deinit(allocator);
+    var stmt = try idx.db.prepare(
+        "SELECT id FROM versions WHERE state = 2 AND staged_copy = 1 ORDER BY id ASC",
+    );
+    defer stmt.finalize();
+    while (try stmt.step()) {
+        try ids.append(allocator, @intCast(stmt.columnInt64(0)));
+    }
+    return try ids.toOwnedSlice(allocator);
+}
+
 /// Marks every version of an unlinked inode dead and removes the inode row.
 /// Requires the inode to have no remaining links. Returns the inode's current
 /// version id so the caller can remove its staging blob after commit.

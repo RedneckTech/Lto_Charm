@@ -141,6 +141,11 @@ pub const ScsiBackend = struct {
         return self.drive.remainingBytes();
     }
 
+    fn syncVtable(ctx: *anyopaque) backend_mod.Error!void {
+        const self: *ScsiBackend = @ptrCast(@alignCast(ctx));
+        return self.drive.sync();
+    }
+
     const vtable = TapeBackend.VTable{
         .inventory = inventoryVtable,
         .load = loadVtable,
@@ -150,6 +155,7 @@ pub const ScsiBackend = struct {
         .readRecordAt = readRecordAtVtable,
         .capacityBytes = capacityBytesVtable,
         .remainingBytes = remainingBytesVtable,
+        .sync = syncVtable,
     };
 };
 

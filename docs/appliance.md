@@ -79,9 +79,9 @@ The parser is intentionally small and strict:
 | `[tape]` | `timeout_ms` | `60000` | `1..=maxInt(u32)`. |
 | `[tape]` | `erase_timeout_ms` | `14400000` (4 h) | `1..=maxInt(u32)`. |
 | `[tape]` | `max_block_bytes` | `1048576` (1 MiB) | `4..=0xFF_FFFF`. |
-| `[tape]` | `max_record_bytes` | `67112960` (64 MiB + 4096) | `4..=maxInt(u32)`. |
+| `[tape]` | `max_record_bytes` | `67112960` (64 MiB + 4096) | `4..=maxInt(u32)`. For SCSI, must be at least the effective `chunk_target_bytes` (clamped to `maxInt(u32)`) plus `56` bytes of formatted chunk overhead (`InvalidCombination` otherwise). Emulator ignores this bound. |
 | `[tape]` | `emulator_dir` | `<state_dir>/emulator` | Absolute path when set, non-empty, no control characters. Derived when omitted. |
-| `[tape]` | `slots` | `["T1"]` | Array of strings with no control characters; emulator backend requires `1..=256` entries (`"-"`/`""`/barcode semantics below). |
+| `[tape]` | `slots` | `["T1"]` | Array of strings with no control characters; emulator backend requires `1..=256` entries (`"-"`/`""`/barcode semantics below), labelled barcodes `<= 1024` bytes, and `tape_capacity_bytes` must fit each barcode-dependent header record (`78 + barcode_len`). |
 | `[tape]` | `tape_capacity_bytes` | `800000000000` | Unsigned integer; emulator backend requires `> 0`. |
 | `[policy]` | `chunk_target_bytes` | `67108864` (64 MiB) | `>= 1`. |
 | `[policy]` | `seal_idle_seconds` | `900` | `1..=31_536_000` (one year); converted to `seal_idle_ns`. |
@@ -119,8 +119,11 @@ and `emulator_dir` unless those keys are explicitly present.
   (for example a stable `/dev/disk/by-path/...` symlink); a serial is resolved
   through sysfs VPD page `0x80` by `scsi.discover.resolve` (see
   [scsi.md](scsi.md)). The resolved device paths, timeout, erase timeout, and
-  record/block limits are passed to `ScsiBackend.open`. The SCSI backend wires
-  `AdminOps` for mail-slot `import`/`export`.
+  record/block limits are passed to `ScsiBackend.open`. SCSI `max_record_bytes`
+  must fit a full formatted chunk (`min(chunk_target_bytes, maxInt(u32)) + 56`);
+  impossible combinations are rejected with a clear `InvalidCombination`
+  message using checked arithmetic before any tape operation. The SCSI backend
+  wires `AdminOps` for mail-slot `import`/`export`.
 - **`backend = "emulator"`**: simulated tapes live as files in `emulator_dir`;
   `slots` must contain `1..=256` entries and `tape_capacity_bytes` must be
   positive. Each slot string is mapped as:
@@ -205,8 +208,11 @@ errors (mount/backend/Core failure) exit `1`; a clean signal shutdown exits
 3. Initialize the tape backend (`TapeSetup.init`): emulator or SCSI discovery
    and `ScsiBackend.open` (plus `AdminOps` for SCSI).
 4. Open `Core` with `index_path`, `staging_root = staging_dir`, the tape
-   backend, and an initial policy. `Core.open` also clears stale open handles,
-   recovers interrupted jobs/reclaim state, and scans the backend inventory.
+   backend, and an initial policy. `Core.open` clears stale open handles,
+   reconciles restart state (finalizes zero-link unlinked inodes and their
+   blobs, evicts disposable clean recall copies, preserves linked dirty staged
+   data and recovery scratch blobs), recovers interrupted jobs/reclaim state
+   (destructive jobs fail closed, reclaim cleanup resumes), and scans inventory.
 5. Chown the root inode (`ROOT_ID = 1`) to the daemon's effective uid/gid
    (`geteuid()`/`getegid()`). This matters because the FUSE mount uses
    `default_permissions`: a root inode owned by `0:0` prevents a non-root
@@ -224,10 +230,15 @@ errors (mount/backend/Core failure) exit `1`; a clean signal shutdown exits
 9. Create the control socket server (Unix stream socket at `control_socket`;
    the parent directory was created in step 2), log `daemon_ready`.
 10. Enter the loop: poll the control socket (100 ms poll timeout) and serve
-    one request per poll; then, unless paused and at least
-    `maintenance_interval_ms` has elapsed since the last maintenance pass,
-    acquire `Fs.lockCore()`, call `core.runMaintenance(now)`, and release it.
-    Control/API operations and FUSE requests share this serialization.
+    one request per poll. Accepted control connections use a bounded 500 ms
+    read deadline and 500 ms reply deadline; idle/slow/non-reading clients are
+    rejected or closed without blocking the loop, incomplete requests never
+    execute partial commands, and control errors do not skip the maintenance
+    check. Then, unless paused and at least `maintenance_interval_ms` has
+    elapsed since the last maintenance pass, acquire `Fs.lockCore()`, call
+    `core.runMaintenance(now)`, and release it. The loop also monitors the
+    FUSE server thread's completion flag and exits if the server dies
+    unexpectedly.
 
 ### Maintenance, pause/resume, and shutdown
 
@@ -249,13 +260,18 @@ pause, maintenance runs on the first post-resume loop tick (within the 100 ms
 control-socket poll) rather than waiting a fresh interval. Pause does not
 disable explicit `seal`/`reclaim` commands or FUSE requests.
 
-On stop (signal or the in-process test stop flag), the loop logs
-`daemon_stop`; the serve guard unmounts FUSE, joins the server thread, and
-deinits the server (logging `fuse_error` if the serve thread failed); deferred
-cleanup closes the control server and unlinks its socket, deinits `Fs`/logger,
-closes `Core`, and destroys the tape backend. A restarted daemon reopens the
-same index/staging and remounts the filesystem; client NFS/Samba handles may
-need remounting after a daemon restart (Phase 1 behavior).
+On intentional stop (signal or the in-process test stop flag), the loop logs
+`daemon_stop`; the serve guard unmounts FUSE, joins the server thread once, and
+deinits the server; deferred cleanup closes the control server and unlinks its
+socket, deinits `Fs`/logger, closes `Core`, and destroys the tape backend.
+Unexpected FUSE worker errors (failed atomic flag/error) or an unexpected
+normal server exit (for example an external unmount/EOF) are propagated: the
+daemon unmounts/joins once and `daemon.run` returns the serve error or
+`FuseServerExited`, so systemd `Restart=on-failure` can restart it. Pending
+deferred lock waiters are cancelled with one `-EINTR` reply each on shutdown.
+A restarted daemon reopens the same index/staging and remounts the filesystem;
+client NFS/Samba handles may need remounting after a daemon restart (Phase 1
+behavior).
 
 ### Signals and exit codes
 
@@ -598,8 +614,12 @@ Installer sequence:
    anything if it fails.
 6. Install files under `$ROOT`: `/usr/lib/lto_charm/bin/ltocharmd` and
    `/usr/lib/lto_charm/bin/ltocharm` (0755),
-   `/usr/lib/lto_charm/web/ltocharm_web.py` (0755),
-   `/etc/systemd/system/ltocharmd.service` and `ltocharm-web.service` (0644).
+   `/usr/lib/lto_charm/web/ltocharm_web.py` (0755), and generated
+   `/etc/systemd/system/ltocharmd.service` / `ltocharm-web.service` (0644).
+   Installed units reference the same runtime config path as `--config`
+   (for isolated `--root` installs, the root prefix is stripped so the unit
+   uses the target path); paths with whitespace/special characters are
+   systemd-quoted. Share fragments are generated from the same config.
 7. Emit `/etc/exports.d/lto_charm.exports` and
    `/etc/samba/smb.d/lto_charm.conf`, and ensure the single Samba include line
    in `/etc/samba/smb.conf` (idempotent).
@@ -613,11 +633,12 @@ Installer sequence:
    Samba password). Re-running the installer overwrites binaries/units/fragments
    and does not duplicate the Samba include.
 
-Systemd units (installed verbatim):
+Systemd units (installed from `packaging/systemd/*` with `--config` substituted
+and quoted):
 
 - `ltocharmd.service`: `After=local-fs.target network.target`,
   `Wants=network.target`, `Type=simple`,
-  `ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config /etc/lto_charm/config.toml`,
+  `ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config "<runtime config path>"`,
   `Restart=on-failure`, `RuntimeDirectory=lto_charm`,
   `RuntimeDirectoryMode=0755`, `WantedBy=multi-user.target`. Runs as root in
   Phase 1 (no `User=`/privilege drop). The runtime directory provides
@@ -625,7 +646,7 @@ Systemd units (installed verbatim):
   dataset is mounted before it starts (fstab/`zfs-mount` ordering).
 - `ltocharm-web.service`: `After=ltocharmd.service`,
   `Wants=ltocharmd.service`, `Type=simple`,
-  `ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config /etc/lto_charm/config.toml`,
+  `ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config "<runtime config path>"`,
   `Restart=on-failure`, `WantedBy=multi-user.target`.
 
 ## Build and test commands
@@ -693,7 +714,9 @@ Live hardware, NFS, and Samba checks remain manual.
 - **USB/foreign media classification remains a Phase 1B limitation.** A
   previously written `lto_charm` tape newly seen by an index is recorded as
   `unformatted` until explicitly initialized; `foreign`/`bad` states are not
-  detected by inventory.
+  detected by inventory. Explicit initialization refuses unknown prewritten
+  media and validates indexed on-media barcode/UUID headers and live extents
+  before erasing.
 - **Bounded logs, single rotation.** Logs rotate only to one `.1` file (about
   8 MiB total across current + `.1`); there is no multi-generation history or
   external logrotate integration.

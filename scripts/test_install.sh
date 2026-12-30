@@ -120,9 +120,9 @@ assert_contains "$ROOT/etc/samba/smb.d/lto_charm.conf" "valid users = ltocharm"
 assert_contains "$ROOT/etc/samba/smb.conf" "include = /etc/samba/smb.d/lto_charm.conf"
 
 assert_contains "$ROOT/etc/systemd/system/ltocharmd.service" \
-    "ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config /etc/lto_charm/config.toml"
+    "ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config \"$TMP/config.toml\""
 assert_contains "$ROOT/etc/systemd/system/ltocharm-web.service" \
-    "ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config /etc/lto_charm/config.toml"
+    "ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config \"$TMP/config.toml\""
 
 run_expect_ok bash "$INSTALLER" \
     --root "$TMP/root" \
@@ -161,7 +161,96 @@ run_expect_fail bash "$INSTALLER" \
     --no-web
 echo "PASS: missing source binaries exit nonzero"
 
-# 5. Share smoke test on a plain directory.
+# 5. Default config path under --root: units use the target runtime path and
+# repeat installation remains idempotent even with whitespace in --root.
+ROOT_DEFAULT="$TMP/root default"
+DEFAULT_STATE="$TMP/default state"
+DEFAULT_STAGING="$TMP/default staging"
+DEFAULT_MOUNT="$TMP/default_mount"
+DEFAULT_EMU="$TMP/default_emulator"
+mkdir -p "$ROOT_DEFAULT/etc/lto_charm" "$DEFAULT_STATE" "$DEFAULT_STAGING" "$DEFAULT_MOUNT" "$DEFAULT_EMU"
+cat >"$ROOT_DEFAULT/etc/lto_charm/config.toml" <<EOF
+[paths]
+mount_point = "$DEFAULT_MOUNT"
+state_dir = "$DEFAULT_STATE"
+staging_dir = "$DEFAULT_STAGING"
+[tape]
+backend = "emulator"
+emulator_dir = "$DEFAULT_EMU"
+slots = ["T1"]
+[shares]
+nfs_enabled = true
+nfs_clients = ["192.168.1.0/24"]
+samba_enabled = true
+samba_share_name = "lto_default"
+EOF
+run_expect_ok bash "$INSTALLER" \
+    --root "$ROOT_DEFAULT" \
+    --bin-dir "$BIN_DIR" \
+    --no-web
+assert_contains "$ROOT_DEFAULT/etc/systemd/system/ltocharmd.service" \
+    "ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config \"/etc/lto_charm/config.toml\""
+assert_contains "$ROOT_DEFAULT/etc/systemd/system/ltocharm-web.service" \
+    "ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config \"/etc/lto_charm/config.toml\""
+assert_contains "$ROOT_DEFAULT/etc/exports.d/lto_charm.exports" "$DEFAULT_MOUNT"
+assert_contains "$ROOT_DEFAULT/etc/samba/smb.d/lto_charm.conf" "[lto_default]"
+run_expect_ok bash "$INSTALLER" \
+    --root "$ROOT_DEFAULT" \
+    --bin-dir "$BIN_DIR" \
+    --no-web
+count="$(grep -Fc -- 'include = /etc/samba/smb.d/lto_charm.conf' "$ROOT_DEFAULT/etc/samba/smb.conf")"
+[[ "$count" -eq 1 ]] || fail "default-path samba include duplicated: count=$count"
+echo "PASS: default config path uses runtime path and repeats idempotently"
+
+# 6. Custom config path with whitespace under --root: units quote the same
+# runtime config and generated shares come from that config.
+ROOT_WS="$TMP/root with space"
+WS_CONFIG="$ROOT_WS/etc/lto_charm/custom configs/daemon config.toml"
+WS_STATE="$TMP/ws state"
+WS_STAGING="$TMP/ws staging"
+WS_MOUNT="$TMP/ws_mount"
+WS_EMU="$TMP/ws emulator"
+mkdir -p "$(dirname -- "$WS_CONFIG")" "$WS_STATE" "$WS_STAGING" "$WS_MOUNT" "$WS_EMU"
+cat >"$WS_CONFIG" <<EOF
+[paths]
+mount_point = "$WS_MOUNT"
+state_dir = "$WS_STATE"
+staging_dir = "$WS_STAGING"
+[tape]
+backend = "emulator"
+emulator_dir = "$WS_EMU"
+slots = ["T1"]
+[shares]
+nfs_enabled = true
+nfs_clients = ["10.0.0.0/8"]
+samba_enabled = true
+samba_share_name = "lto_ws"
+EOF
+run_expect_ok bash "$INSTALLER" \
+    --root "$ROOT_WS" \
+    --config "$WS_CONFIG" \
+    --bin-dir "$BIN_DIR" \
+    --no-web
+assert_contains "$ROOT_WS/etc/systemd/system/ltocharmd.service" \
+    "ExecStart=/usr/lib/lto_charm/bin/ltocharmd --config \"/etc/lto_charm/custom configs/daemon config.toml\""
+assert_contains "$ROOT_WS/etc/systemd/system/ltocharm-web.service" \
+    "ExecStart=/usr/bin/env python3 /usr/lib/lto_charm/web/ltocharm_web.py --config \"/etc/lto_charm/custom configs/daemon config.toml\""
+assert_contains "$ROOT_WS/etc/exports.d/lto_charm.exports" "$WS_MOUNT"
+assert_contains "$ROOT_WS/etc/exports.d/lto_charm.exports" "10.0.0.0/8("
+assert_contains "$ROOT_WS/etc/samba/smb.d/lto_charm.conf" "[lto_ws]"
+assert_contains "$ROOT_WS/etc/samba/smb.d/lto_charm.conf" "path = $WS_MOUNT"
+run_expect_ok bash "$INSTALLER" \
+    --root "$ROOT_WS" \
+    --config "$WS_CONFIG" \
+    --bin-dir "$BIN_DIR" \
+    --no-web
+count="$(grep -Fc -- 'include = /etc/samba/smb.d/lto_charm.conf' "$ROOT_WS/etc/samba/smb.conf")"
+[[ "$count" -eq 1 ]] || fail "custom-path samba include duplicated: count=$count"
+units="$(grep -Fc -- "/etc/lto_charm/custom configs/daemon config.toml" "$ROOT_WS/etc/systemd/system/ltocharmd.service")"
+[[ "$units" -eq 1 ]] || fail "custom config appeared $units times in daemon unit"
+echo "PASS: custom whitespace config path is consistent and repeats idempotently"
+
+# 7. Share smoke test on a plain directory.
 mkdir -p "$TMP/smoke-mount"
 run_expect_ok bash "$SMOKE" --mount "$TMP/smoke-mount"
 assert_contains "$TMP/cmd.out" "share smoke OK"

@@ -38,10 +38,12 @@ pub fn rewind() Cdb {
     return cdb;
 }
 
+/// READ(6) for variable-length blocks: FIXED=0 and SILI=1 so underlength
+/// blocks complete with GOOD status and residual transfer accounting.
 pub fn read6(transfer_len: u24) Cdb {
     var cdb = emptyCdb(6);
     cdb.bytes[0] = 0x08;
-    cdb.bytes[1] = 0x00;
+    cdb.bytes[1] = 0x02; // SILI=1, FIXED=0
     std.mem.writeInt(u24, cdb.bytes[2..][0..3], transfer_len, .big);
     return cdb;
 }
@@ -51,6 +53,17 @@ pub fn write6(transfer_len: u24) Cdb {
     cdb.bytes[0] = 0x0A;
     cdb.bytes[1] = 0x00;
     std.mem.writeInt(u24, cdb.bytes[2..][0..3], transfer_len, .big);
+    return cdb;
+}
+
+/// WRITE FILEMARKS(6). Per the LTO SCSI reference, `count == 0` with
+/// `immediate == false` synchronizes all buffered data and filemarks without
+/// adding a filemark or advancing logical position.
+pub fn writeFilemarks6(count: u24, immediate: bool) Cdb {
+    var cdb = emptyCdb(6);
+    cdb.bytes[0] = 0x10;
+    cdb.bytes[1] = if (immediate) 0x01 else 0x00;
+    std.mem.writeInt(u24, cdb.bytes[2..][0..3], count, .big);
     return cdb;
 }
 
@@ -327,11 +340,17 @@ test "scsi cdb: builders emit exact CDB bytes and lengths" {
 
     const r6 = read6(0x010203);
     try std.testing.expectEqual(@as(u8, 6), r6.len);
-    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0x00, 0x01, 0x02, 0x03, 0x00 }, r6.bytes[0..6]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0x02, 0x01, 0x02, 0x03, 0x00 }, r6.bytes[0..6]);
 
     const w6 = write6(0xFFFFFF);
     try std.testing.expectEqual(@as(u8, 6), w6.len);
     try std.testing.expectEqualSlices(u8, &.{ 0x0A, 0x00, 0xFF, 0xFF, 0xFF, 0x00 }, w6.bytes[0..6]);
+
+    const sync_fm = writeFilemarks6(0, false);
+    try std.testing.expectEqual(@as(u8, 6), sync_fm.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 }, sync_fm.bytes[0..6]);
+    const fm2 = writeFilemarks6(2, true);
+    try std.testing.expectEqualSlices(u8, &.{ 0x10, 0x01, 0x00, 0x00, 0x02, 0x00 }, fm2.bytes[0..6]);
 
     const space = spaceEod();
     try std.testing.expectEqual(@as(u8, 6), space.len);

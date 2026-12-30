@@ -28,6 +28,9 @@ pub const Fs = struct {
     locks: locks.Manager,
     pending_mutex: std.Io.Mutex = .init,
     pending: std.AutoHashMapUnmanaged(u64, *std.atomic.Value(bool)) = .empty,
+    lock_waiters_mutex: std.Io.Mutex = .init,
+    lock_waiters: std.ArrayList(*LockWaiter) = .empty,
+    resolved_replies: std.ArrayList(ResolvedReply) = .empty,
     initialized: std.atomic.Value(bool) = .init(false),
     destroyed: std.atomic.Value(bool) = .init(false),
 
@@ -42,6 +45,9 @@ pub const Fs = struct {
     pub fn deinit(self: *Fs) void {
         self.locks.deinit();
         self.pending.deinit(self.gpa);
+        for (self.lock_waiters.items) |waiter| self.gpa.destroy(waiter);
+        self.lock_waiters.deinit(self.gpa);
+        self.resolved_replies.deinit(self.gpa);
     }
 
     pub fn lockCore(self: *Fs) void {
@@ -53,6 +59,16 @@ pub const Fs = struct {
     }
 
     pub fn handleRaw(self: *Fs, allocator: std.mem.Allocator, request: []const u8) !Reply {
+        return self.handleRawInner(allocator, request, false);
+    }
+
+    /// Server path: blocking SETLKW requests register a deferred waiter and
+    /// return an empty Reply instead of occupying a worker thread.
+    pub fn handleRawDeferred(self: *Fs, allocator: std.mem.Allocator, request: []const u8) !Reply {
+        return self.handleRawInner(allocator, request, true);
+    }
+
+    fn handleRawInner(self: *Fs, allocator: std.mem.Allocator, request: []const u8, defer_lock_waits: bool) !Reply {
         if (request.len < @sizeOf(abi.InHeader)) return error.BadRequest;
 
         const header = readStruct(abi.InHeader, request[0..@sizeOf(abi.InHeader)]);
@@ -70,45 +86,47 @@ pub const Fs = struct {
             return errorReply(allocator, header.unique, errors.EIO);
         }
 
-        return switch (header.opcode) {
-            abi.LOOKUP => self.handleLookup(allocator, header, body),
-            abi.GETATTR => self.handleGetattr(allocator, header, body),
-            abi.SETATTR => self.handleSetattr(allocator, header, body),
-            abi.ACCESS => self.handleAccess(allocator, header, body),
-            abi.STATFS => self.handleStatfs(allocator, header, body),
+        const reply = switch (header.opcode) {
+            abi.LOOKUP => try self.handleLookup(allocator, header, body),
+            abi.GETATTR => try self.handleGetattr(allocator, header, body),
+            abi.SETATTR => try self.handleSetattr(allocator, header, body),
+            abi.ACCESS => try self.handleAccess(allocator, header, body),
+            abi.STATFS => try self.handleStatfs(allocator, header, body),
             abi.SETXATTR,
             abi.GETXATTR,
             abi.LISTXATTR,
             abi.REMOVEXATTR,
-            => errorReply(allocator, header.unique, errors.EOPNOTSUPP),
-            abi.READLINK => self.handleReadlink(allocator, header, body),
-            abi.SYMLINK => self.handleSymlink(allocator, header, body),
-            abi.MKNOD => self.handleMknod(allocator, header, body),
-            abi.MKDIR => self.handleMkdir(allocator, header, body),
-            abi.UNLINK => self.handleUnlink(allocator, header, body),
-            abi.RMDIR => self.handleRmdir(allocator, header, body),
-            abi.RENAME => self.handleRename(allocator, header, body),
-            abi.LINK => self.handleLink(allocator, header, body),
-            abi.OPENDIR => self.handleOpendir(allocator, header, body),
-            abi.READDIR => self.handleReaddir(allocator, header, body),
-            abi.RELEASEDIR => self.handleReleasedir(allocator, header),
-            abi.FSYNCDIR => self.handleFsyncdir(allocator, header, body),
-            abi.RENAME2 => self.handleRename2(allocator, header, body),
-            abi.OPEN => self.handleOpen(allocator, header, body),
-            abi.CREATE => self.handleCreate(allocator, header, body),
-            abi.READ => self.handleRead(allocator, header, body),
-            abi.WRITE => self.handleWrite(allocator, header, body),
-            abi.FLUSH => self.handleFlush(allocator, header, body),
-            abi.FSYNC => self.handleFsync(allocator, header, body),
-            abi.RELEASE => self.handleRelease(allocator, header, body),
-            abi.GETLK => self.handleGetlk(allocator, header, body),
-            abi.SETLK => self.handleSetlk(allocator, header, body, false),
-            abi.SETLKW => self.handleSetlk(allocator, header, body, true),
-            abi.INTERRUPT => self.handleInterrupt(allocator, header, body),
-            abi.FORGET, abi.BATCH_FORGET => .{},
-            abi.DESTROY => self.handleDestroy(allocator, header),
-            else => errorReply(allocator, header.unique, errors.ENOSYS),
+            => try errorReply(allocator, header.unique, errors.EOPNOTSUPP),
+            abi.READLINK => try self.handleReadlink(allocator, header, body),
+            abi.SYMLINK => try self.handleSymlink(allocator, header, body),
+            abi.MKNOD => try self.handleMknod(allocator, header, body),
+            abi.MKDIR => try self.handleMkdir(allocator, header, body),
+            abi.UNLINK => try self.handleUnlink(allocator, header, body),
+            abi.RMDIR => try self.handleRmdir(allocator, header, body),
+            abi.RENAME => try self.handleRename(allocator, header, body),
+            abi.LINK => try self.handleLink(allocator, header, body),
+            abi.OPENDIR => try self.handleOpendir(allocator, header, body),
+            abi.READDIR => try self.handleReaddir(allocator, header, body),
+            abi.RELEASEDIR => try self.handleReleasedir(allocator, header),
+            abi.FSYNCDIR => try self.handleFsyncdir(allocator, header, body),
+            abi.RENAME2 => try self.handleRename2(allocator, header, body),
+            abi.OPEN => try self.handleOpen(allocator, header, body),
+            abi.CREATE => try self.handleCreate(allocator, header, body),
+            abi.READ => try self.handleRead(allocator, header, body),
+            abi.WRITE => try self.handleWrite(allocator, header, body),
+            abi.FLUSH => try self.handleFlush(allocator, header, body),
+            abi.FSYNC => try self.handleFsync(allocator, header, body),
+            abi.RELEASE => try self.handleRelease(allocator, header, body),
+            abi.GETLK => try self.handleGetlk(allocator, header, body),
+            abi.SETLK => try self.handleSetlk(allocator, header, body, false, defer_lock_waits),
+            abi.SETLKW => try self.handleSetlk(allocator, header, body, true, defer_lock_waits),
+            abi.INTERRUPT => try self.handleInterrupt(allocator, header, body),
+            abi.FORGET, abi.BATCH_FORGET => Reply{},
+            abi.DESTROY => try self.handleDestroy(allocator, header),
+            else => try errorReply(allocator, header.unique, errors.ENOSYS),
         };
+        try self.resolveLockWaiters();
+        return reply;
     }
 
     fn handleInit(self: *Fs, allocator: std.mem.Allocator, header: abi.InHeader, body: []const u8) !Reply {
@@ -728,6 +746,7 @@ pub const Fs = struct {
         header: abi.InHeader,
         body: []const u8,
         wait: bool,
+        defer_waits: bool,
     ) !Reply {
         if (body.len < @sizeOf(abi.LkIn)) {
             return errorReply(allocator, header.unique, errors.EINVAL);
@@ -750,30 +769,74 @@ pub const Fs = struct {
         };
         const blocking = wait and kind != .unlock;
 
-        var token = std.atomic.Value(bool).init(false);
-        var token_registered = false;
-        if (blocking) {
-            self.pending_mutex.lockUncancelable(self.core.io);
-            self.pending.put(self.gpa, header.unique, &token) catch |err| {
+        if (!blocking or !defer_waits) {
+            var token = std.atomic.Value(bool).init(false);
+            var token_registered = false;
+            if (blocking) {
+                self.pending_mutex.lockUncancelable(self.core.io);
+                self.pending.put(self.gpa, header.unique, &token) catch |err| {
+                    self.pending_mutex.unlock(self.core.io);
+                    return errorReply(allocator, header.unique, errors.errnoFromError(err));
+                };
                 self.pending_mutex.unlock(self.core.io);
+                token_registered = true;
+            }
+            defer {
+                if (token_registered) {
+                    self.pending_mutex.lockUncancelable(self.core.io);
+                    if (self.pending.get(header.unique)) |registered| {
+                        if (registered == &token) _ = self.pending.remove(header.unique);
+                    }
+                    self.pending_mutex.unlock(self.core.io);
+                }
+            }
+            self.locks.set(inode_id, flock, want, blocking, if (blocking) &token else null) catch |err| {
                 return errorReply(allocator, header.unique, errors.errnoFromError(err));
             };
-            self.pending_mutex.unlock(self.core.io);
-            token_registered = true;
-        }
-        defer {
-            if (token_registered) {
-                self.pending_mutex.lockUncancelable(self.core.io);
-                if (self.pending.get(header.unique)) |registered| {
-                    if (registered == &token) _ = self.pending.remove(header.unique);
-                }
-                self.pending_mutex.unlock(self.core.io);
-            }
+            return appendReply(allocator, header.unique, 0, &.{});
         }
 
-        self.locks.set(inode_id, flock, want, blocking, if (blocking) &token else null) catch |err| {
-            return errorReply(allocator, header.unique, errors.errnoFromError(err));
+        // Deferred blocking SETLKW: serialize try/register against waiter
+        // resolution, then return no reply until the waiter gets the lock,
+        // is interrupted, or shutdown cancels it.
+        self.lock_waiters_mutex.lockUncancelable(self.core.io);
+        self.locks.set(inode_id, flock, want, false, null) catch |err| switch (err) {
+            error.WouldBlock => {
+                const waiter = self.gpa.create(LockWaiter) catch {
+                    self.lock_waiters_mutex.unlock(self.core.io);
+                    return errorReply(allocator, header.unique, errors.ENOMEM);
+                };
+                waiter.* = .{
+                    .unique = header.unique,
+                    .inode_id = inode_id,
+                    .flock = flock,
+                    .want = want,
+                };
+                self.pending_mutex.lockUncancelable(self.core.io);
+                self.pending.put(self.gpa, header.unique, &waiter.token) catch |put_err| {
+                    self.pending_mutex.unlock(self.core.io);
+                    self.gpa.destroy(waiter);
+                    self.lock_waiters_mutex.unlock(self.core.io);
+                    return errorReply(allocator, header.unique, errors.errnoFromError(put_err));
+                };
+                self.pending_mutex.unlock(self.core.io);
+                self.lock_waiters.append(self.gpa, waiter) catch |put_err| {
+                    self.pending_mutex.lockUncancelable(self.core.io);
+                    _ = self.pending.remove(header.unique);
+                    self.pending_mutex.unlock(self.core.io);
+                    self.gpa.destroy(waiter);
+                    self.lock_waiters_mutex.unlock(self.core.io);
+                    return errorReply(allocator, header.unique, errors.errnoFromError(put_err));
+                };
+                self.lock_waiters_mutex.unlock(self.core.io);
+                return .{};
+            },
+            else => |other| {
+                self.lock_waiters_mutex.unlock(self.core.io);
+                return errorReply(allocator, header.unique, errors.errnoFromError(other));
+            },
         };
+        self.lock_waiters_mutex.unlock(self.core.io);
         return appendReply(allocator, header.unique, 0, &.{});
     }
 
@@ -791,6 +854,7 @@ pub const Fs = struct {
         self.pending_mutex.unlock(self.core.io);
         if (found) {
             self.locks.wakeAll();
+            self.resolveLockWaiters() catch {};
             return .{};
         }
         return errorReply(allocator, header.unique, errors.EAGAIN);
@@ -895,6 +959,82 @@ pub const Fs = struct {
         self.destroyed.store(true, .release);
         return reply;
     }
+
+    fn resolveLockWaiters(self: *Fs) !void {
+        self.lock_waiters_mutex.lockUncancelable(self.core.io);
+        defer self.lock_waiters_mutex.unlock(self.core.io);
+        if (self.lock_waiters.items.len == 0) return;
+        try self.resolved_replies.ensureUnusedCapacity(self.gpa, self.lock_waiters.items.len);
+
+        var i: usize = 0;
+        while (i < self.lock_waiters.items.len) {
+            const waiter = self.lock_waiters.items[i];
+            var status: ?i32 = null;
+            if (waiter.token.load(.acquire)) {
+                status = -errors.EINTR;
+            } else {
+                self.locks.set(waiter.inode_id, waiter.flock, waiter.want, false, null) catch |err| switch (err) {
+                    error.WouldBlock => {
+                        i += 1;
+                        continue;
+                    },
+                    else => status = -errors.errnoFromError(err),
+                };
+                if (status == null) status = 0;
+            }
+            if (status) |resolved_status| {
+                self.resolved_replies.appendAssumeCapacity(.{
+                    .unique = waiter.unique,
+                    .status = resolved_status,
+                });
+                self.pending_mutex.lockUncancelable(self.core.io);
+                if (self.pending.get(waiter.unique)) |registered| {
+                    if (registered == &waiter.token) _ = self.pending.remove(waiter.unique);
+                }
+                self.pending_mutex.unlock(self.core.io);
+                self.gpa.destroy(waiter);
+                _ = self.lock_waiters.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Takes all ready replies for deferred SETLKW requests. Caller owns the
+    /// returned slice when non-empty.
+    pub fn drainResolvedReplies(self: *Fs, allocator: std.mem.Allocator) ![]ResolvedReply {
+        self.lock_waiters_mutex.lockUncancelable(self.core.io);
+        defer self.lock_waiters_mutex.unlock(self.core.io);
+        if (self.resolved_replies.items.len == 0) return &.{};
+        const out = try allocator.dupe(ResolvedReply, self.resolved_replies.items);
+        self.resolved_replies.clearRetainingCapacity();
+        return out;
+    }
+
+    /// Cancels all deferred lock waiters on shutdown, queuing one EINTR reply
+    /// per waiter so the server can flush replies before teardown.
+    pub fn cancelAllLockWaiters(self: *Fs) void {
+        self.lock_waiters_mutex.lockUncancelable(self.core.io);
+        for (self.lock_waiters.items) |waiter| waiter.token.store(true, .release);
+        self.lock_waiters_mutex.unlock(self.core.io);
+        self.resolveLockWaiters() catch {};
+        self.locks.wakeAll();
+    }
+
+    pub fn pendingLockWaiterCount(self: *Fs) usize {
+        self.lock_waiters_mutex.lockUncancelable(self.core.io);
+        defer self.lock_waiters_mutex.unlock(self.core.io);
+        return self.lock_waiters.items.len;
+    }
+};
+
+pub const ResolvedReply = struct { unique: u64, status: i32 };
+const LockWaiter = struct {
+    unique: u64,
+    inode_id: u64,
+    flock: bool,
+    want: locks.LockRange,
+    token: std.atomic.Value(bool) = .init(false),
 };
 
 const NulSplit = struct {

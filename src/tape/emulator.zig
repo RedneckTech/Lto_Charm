@@ -16,6 +16,19 @@ pub const Emulator = struct {
     loaded_slot: ?u32,
     tape_capacity_bytes: u64,
     fail_writes_remaining: u32 = 0,
+    fail_write_at: ?u64 = null,
+    fail_erases_remaining: u32 = 0,
+    fail_syncs_remaining: u32 = 0,
+    fail_sync_at: ?u64 = null,
+    fail_next_load: bool = false,
+    fail_next_remaining: bool = false,
+    fail_next_capacity: bool = false,
+    write_calls: u64 = 0,
+    read_calls: u64 = 0,
+    erase_calls: u64 = 0,
+    sync_calls: u64 = 0,
+    load_calls: u64 = 0,
+    unload_calls: u64 = 0,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator, root_path: []const u8, options: Options) !Emulator {
         const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{});
@@ -59,6 +72,45 @@ pub const Emulator = struct {
     pub fn failNextWrites(self: *Emulator, count: u32) void {
         self.fail_writes_remaining = count;
     }
+
+    /// Fails the write call with this 1-based ordinal (other writes succeed).
+    pub fn failWriteAt(self: *Emulator, call_index: u64) void {
+        self.fail_write_at = call_index;
+    }
+
+    pub fn failNextErases(self: *Emulator, count: u32) void {
+        self.fail_erases_remaining = count;
+    }
+
+    pub fn failNextSyncs(self: *Emulator, count: u32) void {
+        self.fail_syncs_remaining = count;
+    }
+
+    /// Fails the sync call with this 1-based ordinal (other syncs succeed).
+    pub fn failSyncAt(self: *Emulator, call_index: u64) void {
+        self.fail_sync_at = call_index;
+    }
+
+    pub fn failNextLoad(self: *Emulator) void {
+        self.fail_next_load = true;
+    }
+
+    pub fn failNextRemaining(self: *Emulator) void {
+        self.fail_next_remaining = true;
+    }
+
+    pub fn failNextCapacity(self: *Emulator) void {
+        self.fail_next_capacity = true;
+    }
+
+    pub fn resetCounters(self: *Emulator) void {
+        self.write_calls = 0;
+        self.read_calls = 0;
+        self.erase_calls = 0;
+        self.sync_calls = 0;
+        self.load_calls = 0;
+        self.unload_calls = 0;
+    }
 };
 
 const vtable: TapeBackend.VTable = .{
@@ -70,6 +122,7 @@ const vtable: TapeBackend.VTable = .{
     .readRecordAt = readRecordAt,
     .capacityBytes = capacityBytes,
     .remainingBytes = remainingBytes,
+    .sync = sync,
 };
 
 fn emulatorFromCtx(ctx: *anyopaque) *Emulator {
@@ -143,6 +196,11 @@ fn inventory(ctx: *anyopaque, allocator: std.mem.Allocator) backend_mod.Error!ba
 
 fn load(ctx: *anyopaque, slot: u32) backend_mod.Error!void {
     const self = emulatorFromCtx(ctx);
+    self.load_calls += 1;
+    if (self.fail_next_load) {
+        self.fail_next_load = false;
+        return error.LoadFailed;
+    }
     if (slot == 0) return error.InvalidSlot;
     const index: usize = @intCast(slot - 1);
     if (index >= self.slots.len) return error.InvalidSlot;
@@ -153,12 +211,18 @@ fn load(ctx: *anyopaque, slot: u32) backend_mod.Error!void {
 
 fn unload(ctx: *anyopaque) backend_mod.Error!void {
     const self = emulatorFromCtx(ctx);
+    self.unload_calls += 1;
     if (self.loaded_slot == null) return error.DriveEmpty;
     self.loaded_slot = null;
 }
 
 fn erase(ctx: *anyopaque) backend_mod.Error!void {
     const self = emulatorFromCtx(ctx);
+    self.erase_calls += 1;
+    if (self.fail_erases_remaining > 0) {
+        self.fail_erases_remaining -= 1;
+        return error.EraseFailed;
+    }
     const slot = try requireLoaded(self);
     var name_buf: [32]u8 = undefined;
     const name = try tapeName(slot, &name_buf);
@@ -172,10 +236,17 @@ fn erase(ctx: *anyopaque) backend_mod.Error!void {
 
 fn writeRecord(ctx: *anyopaque, bytes: []const u8) backend_mod.Error!u64 {
     const self = emulatorFromCtx(ctx);
+    self.write_calls += 1;
     const slot = try requireLoaded(self);
     if (self.fail_writes_remaining > 0) {
         self.fail_writes_remaining -= 1;
         return error.WriteFailed;
+    }
+    if (self.fail_write_at) |ordinal| {
+        if (self.write_calls == ordinal) {
+            self.fail_write_at = null;
+            return error.WriteFailed;
+        }
     }
     if (bytes.len > std.math.maxInt(u32)) return error.WriteFailed;
 
@@ -211,6 +282,7 @@ fn readRecordAt(
     offset: u64,
 ) backend_mod.Error![]u8 {
     const self = emulatorFromCtx(ctx);
+    self.read_calls += 1;
     const slot = try requireLoaded(self);
     var name_buf: [32]u8 = undefined;
     const name = try tapeName(slot, &name_buf);
@@ -251,12 +323,20 @@ fn readRecordAt(
 
 fn capacityBytes(ctx: *anyopaque) backend_mod.Error!u64 {
     const self = emulatorFromCtx(ctx);
+    if (self.fail_next_capacity) {
+        self.fail_next_capacity = false;
+        return error.ReadFailed;
+    }
     _ = try requireLoaded(self);
     return self.tape_capacity_bytes;
 }
 
 fn remainingBytes(ctx: *anyopaque) backend_mod.Error!u64 {
     const self = emulatorFromCtx(ctx);
+    if (self.fail_next_remaining) {
+        self.fail_next_remaining = false;
+        return error.ReadFailed;
+    }
     const slot = try requireLoaded(self);
     var name_buf: [32]u8 = undefined;
     const name = try tapeName(slot, &name_buf);
@@ -269,6 +349,41 @@ fn remainingBytes(ctx: *anyopaque) backend_mod.Error!u64 {
     const used = try payloadUsed(file, self.io, file_size);
     if (used >= self.tape_capacity_bytes) return 0;
     return self.tape_capacity_bytes - used;
+}
+
+fn sync(ctx: *anyopaque) backend_mod.Error!void {
+    const self = emulatorFromCtx(ctx);
+    self.sync_calls += 1;
+    if (self.fail_syncs_remaining > 0) {
+        self.fail_syncs_remaining -= 1;
+        return error.SyncFailed;
+    }
+    if (self.fail_sync_at) |ordinal| {
+        if (self.sync_calls == ordinal) {
+            self.fail_sync_at = null;
+            return error.SyncFailed;
+        }
+    }
+    const slot = try requireLoaded(self);
+    var name_buf: [32]u8 = undefined;
+    const name = try tapeName(slot, &name_buf);
+
+    if (self.dir.openFile(self.io, name, .{ .mode = .read_write })) |opened| {
+        var file = opened;
+        defer file.close(self.io);
+        file.sync(self.io) catch return error.SyncFailed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.SyncFailed,
+    }
+
+    // Persist a newly created or truncated directory entry as well.
+    var dir_file = self.dir.openFile(self.io, ".", .{
+        .allow_directory = true,
+        .mode = .read_only,
+    }) catch return error.SyncFailed;
+    defer dir_file.close(self.io);
+    dir_file.sync(self.io) catch return error.SyncFailed;
 }
 
 test "emulator: inventory reports empty, unlabelled, and labelled slots" {
@@ -449,6 +564,53 @@ test "emulator: injected write failures consume without appending" {
     defer alloc.free(got);
     try std.testing.expectEqualStrings("ok", got);
     try std.testing.expectEqual(@as(u64, 98), try backend.remainingBytes());
+}
+
+test "emulator: sync persists records and fault hooks report errors" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_support.tmpPath(alloc, &tmp, "tape-root");
+    defer alloc.free(root);
+
+    const slots = [_]?[]const u8{"T1"};
+    {
+        var emu = try Emulator.init(std.testing.io, alloc, root, .{ .slots = &slots });
+        const backend = emu.backend();
+        try backend.load(1);
+        try std.testing.expectEqual(@as(u64, 0), try backend.writeRecord("persist"));
+        try backend.sync();
+        try std.testing.expectEqual(@as(u64, 1), emu.sync_calls);
+        try std.testing.expectEqual(@as(u64, 1), emu.write_calls);
+
+        emu.failNextSyncs(1);
+        try std.testing.expectError(error.SyncFailed, backend.sync());
+        emu.failNextErases(1);
+        try std.testing.expectError(error.EraseFailed, backend.erase());
+        emu.failNextRemaining();
+        try std.testing.expectError(error.ReadFailed, backend.remainingBytes());
+
+        emu.failWriteAt(3);
+        try std.testing.expectEqual(@as(u64, 11), try backend.writeRecord("second"));
+        try std.testing.expectError(error.WriteFailed, backend.writeRecord("third"));
+        try std.testing.expectEqual(@as(u64, 21), try backend.writeRecord("fourth"));
+
+        emu.failNextWrites(1);
+        try std.testing.expectError(error.WriteFailed, backend.writeRecord("fifth"));
+        emu.deinit();
+    }
+    {
+        var emu = try Emulator.init(std.testing.io, alloc, root, .{ .slots = &slots });
+        defer emu.deinit();
+        const backend = emu.backend();
+        emu.failNextLoad();
+        try std.testing.expectError(error.LoadFailed, backend.load(1));
+        try backend.load(1);
+        const got = try backend.readRecordAt(alloc, 0);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("persist", got);
+        try std.testing.expectEqual(@as(u64, 1), emu.read_calls);
+    }
 }
 
 test "emulator: drive-empty errors and corrupt framing" {

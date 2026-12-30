@@ -150,8 +150,12 @@ stability across deletes:
   `flags` preserves the Linux open flags (notably `O_APPEND`) for later
   `WRITE`/`RELEASE` operations.
 - Open handles are process-local state; `Core.open` runs
-  `DELETE FROM open_handles` so rows left by a crashed/previous process are
-  cleared on startup.
+  `DELETE FROM open_handles` and reconciles stale handle state: zero-link
+  inodes left by unlink/rename-while-open are finalized (all versions dead,
+  inode deleted, staging blobs removed), and leftover disposable clean recall
+  copies (`state = archived`, `staged_copy = 1`) are evicted. Linked staged
+  (dirty) versions and recovery scratch blobs are preserved. Reconciliation is
+  idempotent across repeated reopens.
 
 ## Supported opcodes and semantics
 
@@ -178,7 +182,7 @@ Supported opcodes (the dispatcher returns `-ENOSYS` for any other opcode):
 | `READ` (15) | `ReadIn`. Resolves `fh` to its inode, clamps size to `MAX_READ`, reads up to EOF via `Core.readFile` (triggering recall of an archived version), returns bytes (empty at/past EOF). |
 | `WRITE` (16) | `WriteIn` + data. Validates `size <= body_remaining` and `size <= MAX_WRITE` (`-EINVAL` otherwise). `O_APPEND` handles use the current inode size as offset, computed under the same `core_mutex` acquisition as the write. Returns `WriteOut{ size }`. |
 | `FLUSH` (25) | `FlushIn`; validates `fh`; releases all POSIX locks held by `lock_owner` on that inode (flock namespace untouched); returns empty success. |
-| `FSYNC` (20) | `FsyncIn`; validates `fh`; calls `Core.fsyncFile` which syncs the current version's staging blob (no-op if no blob) and the staging directory; returns empty success. |
+| `FSYNC` (20) | `FsyncIn`; validates `fh`; calls `Core.fsyncFile`. A staged version must have authoritative blob size >= logical size (`StagingDataMissing` otherwise), then the blob and staging directory are synced; archived clean recalls sync the existing blob if present; returns empty success. |
 | `RELEASE` (18) | `ReleaseIn`. If `release_flags & FUSE_RELEASE_FLOCK_UNLOCK`, releases `lock_owner`'s BSD flock locks on that inode; then `Core.closeHandle` (eviction/finalization below). Returns empty success. If the handle no longer exists, `-ENOENT`. |
 | `OPENDIR` (27) | Optional `OpenIn` body; verifies the inode is a directory (`-ENOTDIR` otherwise); returns `OpenOut{ fh=0, open_flags=0, backing_id=0 }` (directories have no handle rows). |
 | `READDIR` (28) | `ReadIn`. Re-reads entries sorted by name, treats `offset` as the entry index, and emits 8-byte-aligned `fuse_dirent` records (`ino`, `off = index+1`, `namelen`, `type` = `DT_REG`/`DT_DIR`/`DT_LNK`) up to `min(size, MAX_READ)`. If entries remain but none fit, returns `-EINVAL`. Does not synthesize `.`/`..`. |
@@ -252,7 +256,7 @@ returns. On the **last close**:
 
 - If the inode has `nlink = 0` (unlinked/overwritten while open), the inode
   is finalized: all its versions are marked `dead` (`staged_copy = 0`), the
-  inode row is deleted, and the current version's staging blob is removed
+  inode row is deleted, and all of its version staging blobs are removed
   after the transaction commits.
 - Otherwise, if the inode is a regular file whose current version is
   `archived` with `staged_copy = 1` (a clean recall copy), the handler clears
@@ -281,8 +285,10 @@ destroy its data immediately:
   handles close.
 - When `nlink = 0` and the last handle closes, `Core.closeHandle` calls
   `namespace.finalizeUnlinkedInode` (marks all versions `dead`,
-  `staged_copy = 0`, deletes the inode) and removes the current staging blob
-  after commit. Recreating the same path allocates a fresh monotonic inode ID.
+  `staged_copy = 0`, deletes the inode) and removes all of its version staging
+  blobs after commit. If the process dies before the last close, the next
+  `Core.open` performs the same finalization. Recreating the same path
+  allocates a fresh monotonic inode ID.
 - If no handles are open at unlink/rename time, the inode and its versions
   are marked dead/deleted immediately, and the staging blob is removed after
   the namespace transaction commits.
@@ -337,19 +343,24 @@ in `GETLK` conflicts.)
 - `SETLKW` (blocking): `unlock` requests are treated non-blocking. For a lock
   request, `Fs.handleSetlk` registers a per-request atomic cancel token keyed
   by the request `unique` id in `Fs.pending` (under `pending_mutex`), then
-  calls `Manager.set(..., blocking=true, cancel=&token)`. That loops on the
-  lock manager's condition variable while a conflict exists, checking the
-  cancel token before waiting and after each wakeup. On acquisition, wakeups
-  are broadcast to other waiters; on cancel it returns `error.Interrupted` ->
-  `-EINTR`. The pending entry is removed by defer.
+  uses the lock manager's condition variable in the direct `Fs.handleRaw`
+  path; the server uses `Fs.handleRawDeferred`, which registers a deferred
+  `LockWaiter` and returns an empty reply without occupying a worker thread.
+  `Fs.resolveLockWaiters` retries waiters after lock state changes or
+  interrupt, granting at most one reply per request; cancelled waiters get one
+  `-EINTR` reply. Deferred waiters never consume worker threads, so one or
+  four workers can all be blocked on `SETLKW` while unrelated I/O, unlock,
+  interrupt, flush, release, and shutdown still progress.
 - `INTERRUPT`: looks up `InterruptIn.unique` in `Fs.pending`; if present,
-  sets the token and calls `Manager.wakeAll()` (broadcasts the condition), so
-  the blocked waiter wakes and returns `-EINTR`; on success `INTERRUPT` sends
-  no reply bytes. If nobody is pending for that request id, replies `-EAGAIN`.
+  sets the cancel token, wakes direct waiters, and resolves deferred waiters
+  (queuing exactly one `-EINTR` reply for the interrupted `SETLKW`); on
+  success `INTERRUPT` itself sends no reply bytes. If nobody is pending for
+  that request id, replies `-EAGAIN`.
 - Locking is advisory only: it does not block `READ`/`WRITE` in the server.
-  Blocking waits never hold `core_mutex`, so namespace and I/O requests from
-  other workers proceed; the blocked request still consumes one of the four
-  worker threads.
+  Blocking waits never hold `core_mutex`; server-side deferred waiters are
+  bounded structures (no thread per waiter). On server shutdown,
+  `Fs.cancelAllLockWaiters` marks all waiters cancelled and the server writes
+  one `-EINTR` reply per waiter before joining workers.
 - Lock state is in memory only, lost on unmount/restart; the kernel normally
   sends `FLUSH`/`RELEASE` (or owner cleanup) to remove locks when files are
   closed or processes exit.
@@ -451,9 +462,10 @@ LTO_CHARM_FUSE_TESTS=1 zig build test -Doptimize=ReleaseSafe
   and creates a regular file). See the opcode and special-kind notes above.
 - `READDIR` does not synthesize `.` and `..`; it returns stored directory
   entries sorted by name.
-- Stale `open_handles` rows from a killed process remain in the index until
-  the next `Core.open` clears them; in-flight handles cannot survive a
-  restart.
+- Stale `open_handles` rows from a killed process are cleared on the next
+  `Core.open`, which also finalizes zero-link inodes and evicts disposable
+  clean recalls; in-flight handles cannot survive a restart and linked dirty
+  staged data is preserved.
 - `inodes.generation` is always `1`; node-id reuse is prevented by the
   monotonic `inode_seq` allocator rather than generation bumps. Handles are
   per-process and `open_handles` is transient state, not durable metadata.

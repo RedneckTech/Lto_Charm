@@ -57,9 +57,9 @@ FUSE, so they run and pass.
 | 2 | Linux client mounts NFS export from `/etc/fstab`; accesses Samba share with a password; terminal and file manager. | No live NFS/Samba daemon in automated tests; generated fragments are unit-tested (`shares.zig`, installer tests). | Manual on server + Linux client: configure `nfs_clients`/`samba_user`, install NFS/Samba packages, `exportfs -ra`, `smbpasswd -a <user>`, restart services; add NFS/Samba fstab entries on client, `mount -a`, verify via terminal and file manager. **Open**. |
 | 3 | Through both shares: `cd`, `ls`, `mkdir`, `rmdir`, `touch`, copy, `cat`, edit, `mv`, `chmod`, `rm`, symlinks, hard links. | `scripts/share-smoke.sh` (run by `test_install.sh` against a local directory) exercises mkdir, write/read, cp, mv, chmod, hard link, symlink/readlink, touch, directory rename, rm/rmdir. Mounted FUSE integration tests (`src/fuse/integration_test.zig`) cover POSIX namespace operations, open flags, unlink-while-open, sparse/large I/O, mmap, recall eviction, and cross-process locks via a real kernel mount. | Run `scripts/share-smoke.sh --mount /mnt/lto` from a client on both the mounted NFS share and the mounted Samba share, plus equivalent manual terminal/file-manager operations. **Open** (live shares). |
 | 4 | Write more than staging's high watermark; sealing runs, files land on tape, staging drops below low watermark, status shows tape locations. | `Core.runMaintenance` unit test (`core.zig`) with high/low watermarks and seal idle; tape engine tests for seal pressure stopping at low watermark, chunk splitting, multi-tape spanning, pack/commit/free staging. Appliance acceptance test starts a daemon with `staging_high/low_percent = 0` and 64 KiB chunk targets, writes a 200 KiB file through the mount, waits for background maintenance to seal (staging `used_bytes` returns to 0, T1 `used_bytes` > 0), and checks status JSON shows the tape usage. | Manual live run with a configured staging dataset: write > high watermark, watch `ltocharm status` staging drop toward low and tape `used_bytes` grow; confirm tape locations in status. On real hardware this is part of the checklist. **Open** for live hardware; emulator path automated PASS. |
-| 5 | Read archived file: recall runs, bytes match original checksum, clean staging copy gone after close. | Appliance acceptance: writes pattern, seals, reads through mount and compares all 200 000 bytes, polls status until clean recall staging is 0 again. FUSE integration test `archived file recall and clean-copy eviction on close`. Tape engine recall tests (bytes, checksum failure, missing tape, multi-tape, idempotence). | Manual live check: read a sealed file, verify contents, see staging not retain a read cache, check status. **Open** on hardware; emulator path automated PASS. |
+| 5 | Read archived file: recall runs, bytes match original checksum, clean staging copy gone after close. | Appliance acceptance: writes pattern, seals, reads through mount and compares all 200 000 bytes, polls status until clean recall staging is 0 again. FUSE integration test `archived file recall and clean-copy eviction on close`. Tape engine recall tests (bytes, checksum failure, missing tape, multi-tape, idempotence, one read per chunk, full-size sparse/all-zero/empty reconstruction, old-short clean recall compatibility, restore evicts clean copies, missing/short staged data fails closed). | Manual live check: read a sealed file, verify contents, see staging not retain a read cache, check status. **Open** on hardware; emulator path automated PASS. |
 | 6 | Edit archived file: recall, modify, close; new version seals and old chunks dead; fresh read returns new bytes. | Appliance acceptance: overwrites first 10 bytes of sealed file via mounted `pwrite`, waits for reseal, checks `dead_bytes > 0`, reads back edited bytes and staging returns to 0. Tape engine `promoteArchivedForEdit` and version tests. | Manual live check on real hardware/tape. **Open** on hardware; emulator path automated PASS. |
-| 7 | Delete files/dirs; dead space accounted; trigger reclaim; tape repacked/erased and returned to service with remaining contents intact. | Appliance acceptance creates `keep.txt`, seals, deletes `docs/a.txt` and `docs`, runs `ltocharm reclaim` (exit 0), verifies `keep.txt` content via mount and status still `ok`. Tape engine reclaim tests cover candidate threshold, another-tape repack, same-tape staging bridge, no-live-extents erase, packing preference, error recovery, and state restoration; `Core` maintenance test covers reclaim threshold. | Manual live check: delete data, observe `dead_bytes`, run `ltocharm reclaim` (or wait for threshold), verify remaining files and tape returned to service. **Open** on hardware; emulator path automated PASS. |
+| 7 | Delete files/dirs; dead space accounted; trigger reclaim; tape repacked/erased and returned to service with remaining contents intact. | Appliance acceptance creates `keep.txt`, seals, deletes `docs/a.txt` and `docs`, runs `ltocharm reclaim` (exit 0), verifies `keep.txt` content via mount and status still `ok`. Tape engine reclaim tests cover candidate threshold, another-tape repack, disabled live-data same-tape fallback (`ReclaimDeferred`, zero erases), no-live-extents erase, packing preference, destination write/sync and SQL commit failures, post-commit cleanup failure/resume across restarts, and state restoration; `Core` maintenance test covers reclaim threshold and deferred continuation. | Manual live check: delete data, observe `dead_bytes`, run `ltocharm reclaim` (or wait for threshold), verify remaining files and tape returned to service. **Open** on hardware; emulator path automated PASS. |
 | 8 | Restart daemon (and cleanly reboot); after remounting, namespace and contents intact. | Appliance acceptance stops the daemon cleanly (unmount + join), starts a new daemon on the same state, reads archived `keep.txt` and `p.txt` after fresh mount; FUSE integration tests cover unmount cleanly. | Manual server restart and full reboot on a target system: `systemctl restart ltocharmd`, remount/reconnect NFS and Samba clients (Phase 1 clients may require remount after daemon restart), verify namespace/contents; reboot and verify ZFS staging, unit start, mount, status. **Open** manual. |
 | 9 | Fault drill: remove a needed tape / provide no blank tape; reads fail with `EIO` or sealing pauses, status explains why, nothing crashes, staging preserved. | Appliance acceptance fault test: emulator with one small tape (`T9`, 128 KiB) and 300 KiB file; maintenance seal fails with `last_error: "NoUsableTape"`, staging remains > 0, file still reads with exact bytes/size through mount, daemon responds `ok: true` with failed-job error, clean shutdown. Tape engine tests cover missing tape recall (`TapeMissing`), no usable tape, write failure preserving staging, corrupt record/checksum errors; FUSE maps tape/checksum/internal errors to `EIO`. | Manual hardware fault drill: unload/remove a needed tape or fill/remove blank tapes, write/read from client, observe sealing pause/`EIO`, status `errors`, staging preserved; reinsert tape and recover. Include write-protect/medium-error and drive-empty cases from [hardware-checklist.md](hardware-checklist.md) §7. **Open** on hardware; emulator no-blank-tape drill automated PASS. |
 | 10 | Same functional suite passes on emulated backend automatically; real-hardware acceptance passes on at least one supported library + LTO-3/4 drive on hand; manual checklist covers every library + LTO-3/4 combination, untested ones tracked open. | `LTO_CHARM_FUSE_TESTS=1 zig build test` (Debug and ReleaseSafe) runs mounted FUSE integration tests plus the emulator appliance acceptance suite; plain tests cover core/tape/SCSI fake/daemon/CLI/status/log/config/shares/web installer scripts. On this host: automated emulator acceptance **PASS**. | Real-hardware acceptance **OPEN**: complete [hardware-checklist.md](hardware-checklist.md) for at least one supported library + LTO-3/LTO-4 drive actually on hand; track the other combinations as open in that checklist. Live NFS/Samba client acceptance **OPEN** as above. |
@@ -101,9 +101,16 @@ mounts should remain in `/proc/self/mountinfo` after the suite.
 ### Non-mounted automated suites
 
 - **Core/tape engine**: index/namespace/staging, tape format, seal pressure/idle,
-  watermark policy, multi-tape chunk splitting, recall, version promotion,
-  reclaim (including same-tape staging bridge and error recovery), job
-  priorities, inventory/initialize/erase/state transitions.
+  watermark policy, multi-tape chunk splitting, grouped one-read-per-chunk
+  recall and full-size sparse reconstruction, version promotion, safe reclaim
+  (independent destination verification/sync, `ReclaimDeferred` without a
+  destination, resumable post-commit cleanup, error recovery), job
+  priorities, inventory/initialize/erase/state transitions (identity/unknown
+  media/live-extent refusal, interrupted destructive jobs fail closed, failed
+  queued init cancellation), staging integrity/sparse recall, LTO-aware
+  variable-block SCSI reads and sync, FUSE deferred lock waiters, control I/O
+  deadlines, restart reconciliation of stale handles/clean recalls, and
+  config record-bound validation.
 - **SCSI backend**: in-process fake changer/drive (`src/scsi/fake.zig`) for
   CDB/INQUIRY/element-status parsing, profiles, load/unload, mail-slot
   import/export and errors, drive framing/capacity/sense mapping, serial
@@ -111,11 +118,15 @@ mounts should remain in `/proc/self/mountinfo` after the suite.
 - **FUSE layer unit tests** (ungated; also run in plain `zig build test`):
   ABI layouts, protocol handlers, flags/handles (including INIT
   `FUSE_EXPORT_SUPPORT`/`1042`), `.`/`..` LOOKUP via `Core.lookup`, advisory
-  locks, errors, mount option construction.
-- **Appliance units**: config parser/defaults/validation and derived paths;
+  locks (including deferred SETLKW with one/four workers, unrelated I/O,
+  unlock/interrupt/shutdown cancellation and exactly one reply), errors, mount
+  option construction, server error/EOF exit propagation.
+- **Appliance units**: config parser/defaults/validation (SCSI `chunk_target_bytes + 56 <= max_record_bytes`, barcode-dependent emulator header capacity) and derived paths;
   status JSON/text schema; logger rotation; JSON escaping; share renderers;
-  API command dispatch and error mapping; control socket framing/cleanup; CLI
-  parsing/config commands/socket client; daemon emulator tape setup.
+  API command dispatch and error mapping; bounded control socket framing
+  (idle/slow/non-reading/incomplete rejection); CLI parsing/config
+  commands/socket client; daemon early startup failure, serve outcome
+  propagation, emulator tape setup.
 - **Web dashboard** (`python3 -m unittest discover -s web -p 'test_*.py'`):
   config/settings resolution and validation, CLI parser errors, byte
   formatting, HTML escaping/error banner, malformed status tolerance,
@@ -124,7 +135,8 @@ mounts should remain in `/proc/self/mountinfo` after the suite.
 - **Installer/share scripts** (`bash scripts/test_install.sh`): missing config
   copy/exit 1, valid `--root` install and share fragment/include emission,
   idempotent re-run, invalid config abort before install, missing binaries
-  error, and `share-smoke.sh --mount <dir>` self-test/cleanup.
+  error, default/custom whitespace config unit path generation and repeat
+  installs, and `share-smoke.sh --mount <dir>` self-test/cleanup.
 
 ## Manual procedures (open items)
 

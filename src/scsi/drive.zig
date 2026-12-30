@@ -222,8 +222,43 @@ pub const Drive = struct {
         return record_offset;
     }
 
+    /// Flushes the drive's write buffer without adding a filemark or moving
+    /// the logical position (WRITE FILEMARKS(6), count 0, IMMED=0).
+    pub fn sync(self: *Drive) backend_mod.Error!void {
+        const fm = cdb.writeFilemarks6(0, false);
+        var cmd = transport.Command{
+            .cdb = fm.bytes,
+            .cdb_len = fm.len,
+            .direction = .none,
+            .timeout_ms = self.options.timeout_ms,
+        };
+        var result = transport.Result{};
+        self.transport.execute(&cmd, &result) catch {
+            self.position_valid = false;
+            return error.SyncFailed;
+        };
+        if (result.checkCondition()) {
+            self.position_valid = false;
+            if (parsedSense(&result)) |s| {
+                if (s.isMediumNotPresent()) return error.DriveEmpty;
+                if (s.isVolumeOverflow() or (s.asc == 0x00 and s.ascq == 0x02)) return error.TapeFull;
+            }
+            return error.SyncFailed;
+        }
+        if (result.status != transport.Status.good) {
+            self.position_valid = false;
+            return error.SyncFailed;
+        }
+        if (result.residual != 0) {
+            self.position_valid = false;
+            return error.SyncFailed;
+        }
+    }
+
     fn readBlockInto(self: *Drive, data: []u8, eod_error: backend_mod.Error) backend_mod.Error!usize {
-        const r = cdb.read6(@intCast(data.len));
+        const requested = data.len;
+        if (requested == 0 or requested > 0xFF_FFFF) return error.ReadFailed;
+        const r = cdb.read6(@intCast(requested));
         var cmd = transport.Command{
             .cdb = r.bytes,
             .cdb_len = r.len,
@@ -238,10 +273,16 @@ pub const Drive = struct {
                 if (s.isMediumNotPresent()) return error.DriveEmpty;
                 if (s.isEod()) return eod_error;
             }
+            // Preserve medium errors and other non-EOD CHECK CONDITIONs.
             return error.ReadFailed;
         }
         if (result.status != transport.Status.good) return error.ReadFailed;
-        return result.transferred(data.len);
+        // Variable-block READ(6) reports actual length through the residual.
+        // Reject overlength (negative) or inconsistent residuals.
+        if (result.residual < 0) return error.ReadFailed;
+        const residual: usize = @intCast(result.residual);
+        if (residual > requested) return error.ReadFailed;
+        return requested - residual;
     }
 
     pub fn readRecordAt(self: *Drive, allocator: std.mem.Allocator, offset: u64) backend_mod.Error![]u8 {
@@ -407,6 +448,166 @@ test "scsi drive: framing splits large records across SCSI blocks and reads them
     const x = try reopened.readRecordAt(alloc, 0);
     defer alloc.free(x);
     try std.testing.expectEqualStrings("x", x);
+}
+
+test "scsi drive: buffered WRITE FILEMARKS sync flushes without moving position" {
+    const alloc = std.testing.allocator;
+    var fake_lib = try fake.FakeLibrary.init(alloc, .{
+        .model = .tl2000,
+        .slots = &.{"T1"},
+        .capacity_bytes = 8 * 1024 * 1024,
+        .initial_loaded_slot = 1,
+    });
+    defer fake_lib.deinit();
+
+    var drive = try Drive.init(alloc, fake_lib.driveTransport(), .{
+        .max_block_bytes = 256,
+        .max_record_bytes = 4096,
+    });
+    defer drive.deinit();
+
+    try std.testing.expectEqual(@as(u64, 0), try drive.writeRecord("a"));
+    try std.testing.expectEqual(@as(u64, 1), try drive.writeRecord("b"));
+    const blocks_before = fake_lib.slots[0].blocks.items.len;
+    const position_before = fake_lib.position;
+
+    try drive.sync();
+    try std.testing.expectEqual(@as(usize, 1), fake_lib.write_filemarks_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_lib.invalid_write_filemarks_calls);
+    try std.testing.expectEqual(blocks_before, fake_lib.slots[0].blocks.items.len);
+    try std.testing.expectEqual(position_before, fake_lib.position);
+    // Logical block offsets continue where they left off after sync.
+    try std.testing.expectEqual(@as(u64, 2), try drive.writeRecord("c"));
+
+    // The fake enforces non-immediate, zero-count WRITE FILEMARKS only.
+    const bad_count = cdb.writeFilemarks6(1, false);
+    var cmd = transport.Command{ .cdb = bad_count.bytes, .cdb_len = bad_count.len, .direction = .none };
+    var result = transport.Result{};
+    try fake_lib.driveTransport().execute(&cmd, &result);
+    try std.testing.expect(result.checkCondition());
+    const bad_immed = cdb.writeFilemarks6(0, true);
+    cmd = .{ .cdb = bad_immed.bytes, .cdb_len = bad_immed.len, .direction = .none };
+    result = .{};
+    try fake_lib.driveTransport().execute(&cmd, &result);
+    try std.testing.expect(result.checkCondition());
+    try std.testing.expectEqual(@as(usize, 2), fake_lib.invalid_write_filemarks_calls);
+
+    // No medium present maps to DriveEmpty.
+    try fake_lib.driveTransport().execute(&cmd, &result);
+    var empty_fake = try fake.FakeLibrary.init(alloc, .{
+        .model = .tl2000,
+        .slots = &.{},
+    });
+    defer empty_fake.deinit();
+    var empty_drive = try Drive.init(alloc, empty_fake.driveTransport(), .{});
+    defer empty_drive.deinit();
+    try std.testing.expectError(error.DriveEmpty, empty_drive.sync());
+}
+
+test "scsi drive: variable-block reads handle short/exact/final blocks, ILI, EOD, overlength and medium errors" {
+    const alloc = std.testing.allocator;
+    var fake_lib = try fake.FakeLibrary.init(alloc, .{
+        .model = .tl2000,
+        .slots = &.{"T1"},
+        .capacity_bytes = 8 * 1024 * 1024,
+        .initial_loaded_slot = 1,
+    });
+    defer fake_lib.deinit();
+
+    var drive = try Drive.init(alloc, fake_lib.driveTransport(), .{
+        .max_block_bytes = 64,
+        .max_record_bytes = 4096,
+    });
+    defer drive.deinit();
+
+    // Exact-size single block (4-byte framing + 60-byte payload = 64).
+    const exact = try alloc.alloc(u8, 60);
+    defer alloc.free(exact);
+    fillPattern(exact);
+    try std.testing.expectEqual(@as(u64, 0), try drive.writeRecord(exact));
+    const got_exact = try drive.readRecordAt(alloc, 0);
+    defer alloc.free(got_exact);
+    try std.testing.expectEqualSlices(u8, exact, got_exact);
+
+    // Short final continuation block (104 bytes -> 64 + 40).
+    try drive.erase();
+    const spanning = try alloc.alloc(u8, 100);
+    defer alloc.free(spanning);
+    fillPattern(spanning);
+    try std.testing.expectEqual(@as(u64, 0), try drive.writeRecord(spanning));
+    const got_span = try drive.readRecordAt(alloc, 0);
+    defer alloc.free(got_span);
+    try std.testing.expectEqualSlices(u8, spanning, got_span);
+
+    // End of data (offset 2 is the first physical block past the 2-block record).
+    try std.testing.expectError(error.RecordNotFound, drive.readRecordAt(alloc, 2));
+
+    // Short header block.
+    try drive.erase();
+    try fake_lib.appendRawBlock(1, &.{ 1, 2 });
+    fake_lib.position = 0;
+    try std.testing.expectError(error.CorruptRecord, drive.readRecordAt(alloc, 0));
+
+    // Truncated continuation block (header declares 100 payload, first block
+    // full 64, continuation only 20 instead of expected 44).
+    try drive.erase();
+    var first_block: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, first_block[0..4], 100, .little);
+    @memset(first_block[4..], 0xAA);
+    try fake_lib.appendRawBlock(1, &first_block);
+    const trunc_tail: [20]u8 = @splat(0xBB);
+    try fake_lib.appendRawBlock(1, &trunc_tail);
+    fake_lib.position = 0;
+    try std.testing.expectError(error.CorruptRecord, drive.readRecordAt(alloc, 0));
+
+    // Missing continuation (EOD mid-record) is corrupt, not RecordNotFound.
+    try drive.erase();
+    try fake_lib.appendRawBlock(1, &first_block);
+    fake_lib.position = 0;
+    try std.testing.expectError(error.CorruptRecord, drive.readRecordAt(alloc, 0));
+
+    // Overlength block (100 > requested 64): SILI response is GOOD with a
+    // negative residual, which the drive rejects.
+    try drive.erase();
+    var big_block: [100]u8 = @splat(0xCC);
+    std.mem.writeInt(u32, big_block[0..4], 96, .little);
+    try fake_lib.appendRawBlock(1, &big_block);
+    fake_lib.position = 0;
+    try std.testing.expectError(error.ReadFailed, drive.readRecordAt(alloc, 0));
+
+    // ILI response when SILI=0 on an underlength block.
+    try drive.erase();
+    try fake_lib.appendRawBlock(1, "short");
+    fake_lib.position = 0;
+    {
+        var ili_cmd = cdb.read6(10);
+        ili_cmd.bytes[1] = 0x00; // SILI=0, FIXED=0
+        var data: [10]u8 = @splat(0);
+        var cmd = transport.Command{
+            .cdb = ili_cmd.bytes,
+            .cdb_len = ili_cmd.len,
+            .direction = .from_device,
+            .data = &data,
+            .timeout_ms = 1000,
+        };
+        var result = transport.Result{};
+        try fake_lib.driveTransport().execute(&cmd, &result);
+        try std.testing.expect(result.checkCondition());
+        const parsed = sense.Sense.parse(&result.sense) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(parsed.ili);
+        try std.testing.expectEqual(@as(u32, 5), parsed.information);
+        try std.testing.expectEqual(@as(i32, 5), result.residual);
+    }
+
+    // Medium errors are preserved, not mistaken for EOD/corruption.
+    try drive.erase();
+    _ = try drive.writeRecord("payload");
+    fake_lib.position = 0;
+    fake_lib.fail_next_read_medium = true;
+    try std.testing.expectError(error.ReadFailed, drive.readRecordAt(alloc, 0));
+    const retry = try drive.readRecordAt(alloc, 0);
+    defer alloc.free(retry);
+    try std.testing.expectEqualStrings("payload", retry);
 }
 
 test "scsi drive: capacity, remaining capacity, and log-sense fallback" {

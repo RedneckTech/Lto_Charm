@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 usage() {
     cat <<'EOF'
@@ -88,6 +89,36 @@ fi
 if [[ -z "$CONFIG" ]]; then
     CONFIG="$(root_path /etc/lto_charm/config.toml)"
 fi
+
+# Path used by installed systemd units. For an isolated --root install, strip
+# the staging root so the unit runs against the target system's path.
+if [[ "$ROOT" == "/" ]]; then
+    RUNTIME_CONFIG="$CONFIG"
+elif [[ "$CONFIG" == "$ROOT"/* ]]; then
+    RUNTIME_CONFIG="${CONFIG#"$ROOT"}"
+    [[ -n "$RUNTIME_CONFIG" ]] || RUNTIME_CONFIG="/"
+else
+    RUNTIME_CONFIG="$CONFIG"
+fi
+
+systemd_config_arg() {
+    local path="$1"
+    local escaped="${path//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    escaped="${escaped//%/%%}"
+    escaped="${escaped//\$/\$\$}"
+    printf '"%s"' "$escaped"
+}
+
+install_unit_with_config() {
+    local src="$1"
+    local dest="$2"
+    local content
+    content="$(<"$src")"
+    content="${content//\/etc\/lto_charm\/config.toml/$CONFIG_ARG}"
+    printf '%s\n' "$content" > "$dest"
+    chmod 644 "$dest"
+}
 
 EXAMPLE_CONFIG="$REPO/packaging/config.example.toml"
 WEB_SOURCE="$REPO/web/ltocharm_web.py"
@@ -192,9 +223,9 @@ chmod 755 "$BIN_DEST_DIR/ltocharmd" "$BIN_DEST_DIR/ltocharm"
 cp -- "$WEB_SOURCE" "$WEB_DEST_DIR/ltocharm_web.py"
 chmod 755 "$WEB_DEST_DIR/ltocharm_web.py"
 
-cp -- "$UNIT_DAEMON" "$UNIT_DEST_DIR/ltocharmd.service"
-cp -- "$UNIT_WEB" "$UNIT_DEST_DIR/ltocharm-web.service"
-chmod 644 "$UNIT_DEST_DIR/ltocharmd.service" "$UNIT_DEST_DIR/ltocharm-web.service"
+CONFIG_ARG="$(systemd_config_arg "$RUNTIME_CONFIG")"
+install_unit_with_config "$UNIT_DAEMON" "$UNIT_DEST_DIR/ltocharmd.service"
+install_unit_with_config "$UNIT_WEB" "$UNIT_DEST_DIR/ltocharm-web.service"
 
 # Emit share configuration (comments only when a share is disabled).
 "$BIN_DIR/ltocharm" --config "$CONFIG" config shares nfs > "$EXPORTS_FILE"

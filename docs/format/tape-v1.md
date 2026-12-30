@@ -80,19 +80,20 @@ Encoding rejects `seq == 0` (`InvalidRecord`) and payloads larger than `maxInt(u
 - In normal sealing, chunk `seq` starts at `1` on each tape and increases by one for every chunk appended to that tape. The header record is not a chunk and does not consume a sequence number.
 - `tapes.next_seq` is the next sequence number to assign; it is `1` for a newly initialised tape and is committed together with the chunk metadata.
 - When reclaim writes to another tape, it continues at that destination's `next_seq`.
-- Same-tape reclaim (the staging bridge) erases and rewrites the source tape but starts its new chunks at the saved `next_seq` rather than resetting to `1`.
-- Reclaim with no live extents erases the source, writes a fresh header, and resets `next_seq` to `1`.
+- Live-data same-cartridge reclaim is intentionally disabled (no safe independent destination means `ReclaimDeferred`); reclaim no longer erases and rewrites a source cartridge while it is the only copy of live data.
+- Reclaim with no live extents still erases the source, writes a fresh header, and resets `next_seq` to `1`.
 - Explicit re-initialisation resets `next_seq` to `1`.
 
 ## Backend boundary
 
-`TapeBackend` (`src/tape/backend.zig`) is a vtable over an opaque `ctx`: `inventory`, `load`, `unload`, `erase`, `writeRecord`, `readRecordAt`, `capacityBytes`, and `remainingBytes`.
+`TapeBackend` (`src/tape/backend.zig`) is a vtable over an opaque `ctx`: `inventory`, `load`, `unload`, `erase`, `writeRecord`, `readRecordAt`, `capacityBytes`, `remainingBytes`, and `sync`.
 
 - `writeRecord(bytes)` appends one complete record and returns its **record-start offset** (the byte offset of the record, which for the emulator is the start of its length prefix). Offsets are opaque to the format and engine layers; `readRecordAt(offset)` must return the exact record written at that offset.
 - Offsets remain valid until `erase()`; erase discards all records and resets the tape to empty. A fresh `writeRecord` after erase returns offset `0`.
 - A single drive holds at most one loaded slot at a time. `load`/`unload` manage the ever-changing slot position; the engine calls `inventory` to find the current slot for a barcode and swaps cartridges as needed.
 - Backend capacity accounting counts stored record **payload** bytes: for `lto_charm` tapes that is the complete header record (`headerRecordLen(barcode_len)`) plus each complete chunk record (`chunkRecordLen(payload_len)`). Backend framing bytes are not counted. A write that would exceed capacity must fail with `error.TapeFull` without modifying the tape. `remainingBytes()` reports capacity minus stored record bytes.
 - `chunks.payload_len` (and therefore tape `used_bytes`/`live_bytes`) counts only chunk data payload, not chunk headers, checksums, or emulator framing.
+- `sync()` flushes the currently loaded cartridge and makes its records durable. The emulator fsyncs the slot file and library directory; the SCSI backend issues non-immediate, zero-count `WRITE FILEMARKS(6)` (IMMED=0, count=0), which synchronizes buffered data without writing a filemark or changing logical position. The engine syncs before changing media, before committing a seal batch, during initialization, and throughout reclaim.
 
 ### SCSI backend framing
 
@@ -104,7 +105,7 @@ The SCSI backend (`ScsiBackend` in `src/scsi/backend.zig`, `Drive` in `src/scsi/
 - Drive capacity and remaining space come from `LOG SENSE` page `0x31` (remaining parameter `0x0001`, maximum capacity `0x0003`, reported in MiB and converted to bytes by ×1,048,576); `capacityBytes()` falls back to the LTO-3/LTO-4 native capacity when the drive rejects the page with ILLEGAL REQUEST. A write that reaches EOM/`VOLUME OVERFLOW` maps to `error.TapeFull`.
 - The framing length prefix is a backend detail, not part of format v1: it is not included in `chunks.payload_len` (or tape `used_bytes`/`live_bytes`), and the records stored are unchanged v1 header/chunk records.
 
-Engine ordering is generally write-first, commit-second: records are written through the backend, then chunk/extent/version/tape metadata is committed in one SQLite transaction, then staging blobs are deleted. A failed seal write leaves staging and version metadata unchanged (although physical records already appended earlier in the same failed operation may remain unreferenced). One exception is cross-tape reclaim: the index transaction commits the new chunk/extent/tape rows before the source tape is physically erased and rewritten with a fresh header. If that post-commit erase or header write fails, the job is still marked failed even though the index already committed (the source row is already `blank` and the target `active`).
+Engine ordering is generally write-first, sync, commit-second: records are written through the backend, destination records are verified and synced, then chunk/extent/version/tape metadata is committed in one SQLite transaction, then staging blobs are deleted. A failed seal write or sync leaves staging and version metadata unchanged (although physical records already appended earlier in the same failed operation may remain unreferenced). Cross-tape reclaim commits replacement mappings only after verifying and syncing the destination; the source tape remains in `reclaiming` (unavailable for reuse) until its erase, fresh header write, and sync succeed. Cleanup is resumable across restarts; a failed post-commit cleanup never loses live data because mappings already point at the synced destination.
 
 ## Emulated library and file layout
 
@@ -127,7 +128,7 @@ Engine ordering is generally write-first, commit-second: records are written thr
 |---:|---|---|
 | 1 | `unformatted` | Labelled cartridge first seen in inventory; not formatted by `lto_charm`. Never auto-used. |
 | 2 | `blank` | Initialised and empty (or reclaimed/erased with only a header). Auto-selectable for new appends. |
-| 3 | `active` | Current append target. Sealer appends to it; also the result of same-tape reclaim. |
+| 3 | `active` | Current append target. Sealer appends to it; reclaim destination becomes active after verified/synced repack. |
 | 4 | `full` | No longer appendable (ran out of room or marked full). Reclaim candidate if dead threshold met. |
 | 5 | `needs_reclaim` | Qualified by `reclaimCandidates`; waiting for a reclaim job. |
 | 6 | `reclaiming` | Transient state while `reclaimTape` runs. |
@@ -152,10 +153,12 @@ Initialisation is always explicit: `Core.initializeTape(barcode, now)` refreshes
 `initializeTapeById`:
 
 1. Fails with `TapeMissing` if the tape is `missing` or has no slot.
-2. Loads the slot, erases the backend tape, generates a new random 16-byte UUID, reads `capacityBytes()`, and writes a fresh header with that UUID, the barcode, capacity, and `created_ns = now`.
-3. In one index transaction, deletes all extents referencing chunks on this tape and then all chunks on this tape, and updates the tape row to `state = blank`, new `tape_uuid`, `capacity_bytes`, `slot`, `next_seq = 1`, `state_before_missing = NULL`, `created_ns = updated_ns = now`.
+2. Loads the slot (verifying inventory barcode) and validates identity: an indexed cartridge with a UUID must have an on-media `LTOCHARM` header with the same barcode and UUID (`TapeIdentityMismatch` on missing/unreadable/mismatch). An indexed cartridge with no UUID (`unformatted`) is accepted only if the media is truly blank; unknown prewritten records fail with `TapeUnknownMedia`.
+3. Refuses to erase if any extent on the tape belongs to a non-dead version (`TapeHasLiveData`), including open unlinked files and versions spanning cartridges. Dead-only extents are safe to erase. The guard runs before capacity/header work and again immediately before `erase()`.
+4. Reads `capacityBytes()`, checks that the actual barcode-dependent `headerRecordLen(barcode_len)` fits (`TapeTooSmall`), generates a new UUID, and encodes the full header record **before** erasing, so encoding/capacity failures never authorize an erase.
+5. Erases the backend tape, writes the header, syncs, and only then commits the index transaction that deletes extents/chunks on this tape and updates the row to `state = blank`, new `tape_uuid`, `capacity_bytes`, `slot`, `next_seq = 1`, `state_before_missing = NULL`, `created_ns = updated_ns = now`.
 
-Any present cartridge can be explicitly initialised and erased, including `unformatted`, `foreign`, `bad`, `blank`, `active`, `full`, `needs_reclaim`, or `reclaiming`; only `missing`/slot-less tapes are refused. Explicit initialisation always creates a new identity (new UUID and timestamps).
+Before erasing, initialization persists the intended UUID in `meta` (`tape_init_pending_<tape_id>`) and removes it in the same index transaction that commits the new tape row. If sync or the index commit fails after the header reaches media, a retry recognizes that pending UUID/barcode on media (or a missing header after a failed erase) and can safely reinitialize; the pending key is removed on success. Destructive jobs are fail-closed on restart: `jobs.recoverInterrupted` marks pending/running `tape_init` and `reclaim` jobs failed (`Interrupted`) instead of replaying them; `Core.initializeTape` cancels its queued `tape_init` job if the command reports failure (for example because a higher-priority job failed first), so nothing erases a cartridge later behind the operator's back.
 
 ### Automatic selection
 
@@ -185,22 +188,16 @@ On completion, one SQLite transaction inserts `chunks` and `extents`, marks each
 
 ## Recall verification
 
-Reading an archived file goes through `Core.readFile`, which enqueues and waits for a `recall` job unless `versions.staged_copy = 1`. `recallVersion`:
+Reading an archived file goes through `Core.readFile`. Clean recall copies are disposable: if an archived version has `staged_copy = 1`, the engine validates that the blob covers the data range of its extents; a missing/short copy is invalidated and recalled again from tape. Older short clean recalls that cover all extents (and zero-extent all-zero/empty versions) remain readable with implied zero-filled trailing sparse regions. Staged (`state = 1`) blobs are authoritative: short or missing staged data is `StagingDataMissing` before reads, edits, fsync, promotion, or sealing, and a damaged version is never marked archived.
 
-- Returns immediately for a staged version or an archived version that already has `staged_copy = 1`; a dead version fails with `InvalidState`.
-- Iterates the version's extents ordered by `logical_offset`, `id`, joining chunk and tape rows. For each extent:
-  - Checks `chunks.checksum` is a 32-byte blob, else `ChecksumMismatch`.
-  - Rejects a missing tape or `slot IS NULL` with `TapeMissing`.
-  - Rejects `foreign`, `unformatted`, `bad`, and `blank` tape states with `TapeUnavailable`; `active`, `full`, `needs_reclaim`, and `reclaiming` are readable.
-  - Loads the tape's slot (verifying the barcode is still present in inventory; otherwise `TapeMissing`), then reads the record at `chunks.tape_offset`.
-  - Decodes the chunk record: the record-level SHA-256 must match (`ChecksumMismatch`), as must magic/version/structure (`InvalidMagic`, `UnsupportedVersion`, `Truncated`, `InvalidRecord`).
-  - Verifies `decoded.seq == chunks.seq`, `decoded.payload.len == chunks.payload_len`, and `SHA-256(decoded.payload) == chunks.checksum`; any mismatch is `ChecksumMismatch` (the seq and length mismatches deliberately surface as checksum errors).
-  - Verifies `chunk_offset` and `length` lie within the decoded payload, else `InvalidRecord`.
-  - Writes the verified slice into the version's staging blob at `logical_offset` (sparse holes are never written and read back as zeroes).
-- After all extents verify, a transaction sets `versions.staged_copy = 1` for the archived version (it does not change `state`). A zero-extent archived file also gets `staged_copy = 1` with no blob file.
-- On any error, any partially written staging blob is removed and `staged_copy` remains `0`. Backend errors (`DriveEmpty`, `ReadFailed`, `RecordNotFound`, `CorruptRecord`, etc.) propagate.
+`recallVersion`:
 
-`evictCleanRecall(inode_id)` deletes the staging blob and clears `staged_copy` for an archived version; the archived data remains on tape and a later read recalls again. It is not a read cache.
+- Validates `versions.staged_copy` as above; a dead version fails with `InvalidState`; a valid clean copy is idempotent.
+- Reconstructs into fresh storage, grouped by `chunk_id` (ordered by chunk then logical offset), so each chunk record is read and verified exactly once even when the version has many extents from the same 64 KiB chunk. Extents from multiple cartridges and interleaved logical offsets are supported.
+- For each chunk: rejects missing tape or `slot IS NULL` with `TapeMissing`; rejects `foreign`, `unformatted`, `bad`, `blank` with `TapeUnavailable`; loads the slot; reads the record at `chunks.tape_offset`; decodes the record-level SHA-256 (`ChecksumMismatch`, magic/version/structure errors); verifies `decoded.seq`, `decoded.payload.len`, and `SHA-256(decoded.payload) == chunks.checksum`; verifies each extent's logical bounds within `versions.size` and `chunk_offset`/`length` within the decoded payload.
+- Writes verified slices at their logical offsets, then truncates the fresh blob to the full logical `versions.size` so zero-only, trailing sparse, and empty files reconstruct at full size. It verifies the final blob size and only then commits `versions.staged_copy = 1` (without changing `state`). On any error the partial blob is removed and `staged_copy` stays `0`.
+
+`evictCleanRecall(inode_id)` deletes the staging blob and clears `staged_copy` for an archived version; a later read recalls again. It is not a read cache. `Core.open` also evicts leftover clean recall copies on restart (all handles are gone), while preserving linked staged (dirty) versions and recovery scratch blobs.
 
 ## Live/dead accounting and tape statistics
 
@@ -222,29 +219,21 @@ dead_bytes * 100 >= used_bytes * reclaim_dead_percent
 
 ## Reclaim
 
-`reclaimTape(tape_id, now_ns)` repacks the live extents of a `full` or `needs_reclaim` tape and erases the old copy. Steps:
+`reclaimTape(tape_id, now_ns)` repacks live extents of a `full`/`needs_reclaim` tape onto an independent destination and cleans up the source. It never uses the source cartridge as the live-data destination.
 
-1. Read the tape row; preflight checks run in this order:
-   - unknown tape id → `TapeNotFound`;
-   - state is `missing` **or** `slot IS NULL` → `TapeMissing`;
-   - state is neither `full` nor `needs_reclaim` → `TapeNotReclaimable`;
-   - `tape_uuid` is `NULL` or not exactly 16 bytes → `InvalidState` (row parsing treats a non-16-byte UUID blob as no UUID, like `NULL`).
+1. Read the tape row; unknown → `TapeNotFound`, `missing`/slotless → `TapeMissing`, other than `full`/`needs_reclaim` (except committed `reclaiming` cleanup) → `TapeNotReclaimable`, missing UUID → `InvalidState`. A `reclaiming` tape with no chunks can finish resumable cleanup.
+2. Set the source to `reclaiming` (state 6), `updated_ns = now`. Use scratch blob `SCRATCH_ID_BASE + tape_id`. On any error before commit, restore the previous state and delete scratch.
+3. Collect old chunk ids and live extents (`versions.state != 3`), ordered by chunk id, offset, extent id.
+4. **No live extents:** in one transaction delete extents/chunks referencing the source while leaving the source `reclaiming`; commit, remove scratch, then erase the source, write its fresh header (same UUID/barcode/capacity/created time after checking `capacity_bytes >= headerRecordLen(barcode_len)`), sync, and set it `blank` with `next_seq = 1`. Cleanup is resumable.
+5. **Live extents:** load the source, validate its on-media header UUID/barcode, stream each live extent into scratch, reading each source chunk record once and verifying record checksum/seq/payload length/payload hash and extent bounds; stage bytes contiguously.
+6. Pack staged bytes into planned chunks of at most the clamped `chunk_target_bytes`, splitting extents as needed; `required_record_bytes` sums `chunkRecordLen(planned_payload_len)`.
+7. Choose an independent destination (`id != source`, state `active` preferred then `blank`, with a slot). A candidate must load, match its indexed on-media barcode/UUID, and report `remainingBytes() >= required_record_bytes`. Failed loads/identity/capacity queries reject the candidate. If no independent destination is safe, return `ReclaimDeferred` (retryable), restore the source state, remove scratch, and perform **zero** erase/write operations; other maintenance jobs continue.
+8. Write planned chunks to the destination starting at its `next_seq`. Verify every written destination record (seq, payload length, payload checksum) by reading it back, then `sync()` the destination. Only after verification and sync commit the replacement mappings.
+9. In one transaction insert new chunk rows, update/insert extent rows for the new locations, delete extents and chunks referencing the old source chunks, and set the destination `active` with its new `next_seq`. The source row stays `reclaiming`; commit. Remove scratch.
+10. Finish source cleanup (also resumable): load source, validate its header if present (a missing header is allowed if an earlier attempt erased before header rewrite; a present header must match indexed barcode/UUID), verify no non-dead extents reference the source, erase source, write fresh header, sync, and only then set source `blank`, `next_seq = 1`, `state_before_missing = NULL`, `updated_ns = now`. Until this succeeds the source is unavailable for reuse.
+11. `recoverReclaiming` on startup: tapes with chunks reset to `needs_reclaim` (uncommitted reclaim); tapes with zero chunks run the resumable cleanup (erase/header/sync/blank). Cleanup failures leave the tape `reclaiming` for a later retry/restart.
 
-   For example, a `blank` tape with `tape_uuid IS NULL` returns `TapeNotReclaimable`, not `InvalidState`, because the state check precedes the UUID check. Remember the previous state.
-2. Set the tape to `reclaiming` (state 6), `updated_ns = now`.
-3. Use a staging scratch blob named `SCRATCH_ID_BASE + tape_id` (`SCRATCH_ID_BASE = 1 << 63`, never a real version id). On any error before commit, restore the previous state and delete the scratch blob.
-4. Collect all old chunk ids for the source tape, and all **live** extents on it (`versions.state != 3`), ordered by chunk id, `chunk_offset`, extent id.
-5. **No live extents:** load the source, erase it, rewrite a fresh header with the same UUID/barcode/capacity/created time; in one transaction delete extents referencing the old chunks, delete the old chunks, and set the tape to `blank` with `next_seq = 1`, `state_before_missing = NULL`, `updated_ns = now`; commit and remove scratch.
-6. **Live extents exist:** load the source and stream each live extent into scratch, reading each source chunk record once, verifying its record checksum, `seq`, `payload_len`, and payload hash exactly as recall does; bounds errors are `InvalidRecord`. Scratch offsets are contiguous.
-7. Pack the staged bytes sequentially into planned chunks of at most the clamped `chunk_target_bytes`, splitting extents across chunk boundaries when necessary. `required_record_bytes` is the sum of `chunkRecordLen(planned_payload_len)`.
-8. Choose a destination: a tape other than the source, in state `active` (preferred) or `blank`, with a slot, ordered active first then blank, both by ascending id; skip candidates that cannot be loaded or whose `remainingBytes() < required_record_bytes`. If none fits, use the same-tape bridge.
-9. Write the new chunks:
-   - **Another tape destination:** stream planned chunks from scratch to the destination (which is loaded), starting at `destination.next_seq`. The destination becomes `active` with `next_seq = old_next_seq + chunk_count`.
-   - **Same-tape bridge:** require stored `capacity_bytes >= headerRecordLen(barcode_len)` and `capacity_bytes - headerRecordLen(barcode_len) >= required_record_bytes`, else `TapeTooSmall`. Load the source, erase it, rewrite its header (same UUID/barcode/capacity/created time), then write planned chunks starting at the source's saved `next_seq`. The tape becomes `active` with `next_seq = saved_next_seq + chunk_count`.
-10. In one transaction: insert new chunk rows; for each original live extent update its row to its first piece (new `chunk_id`, `chunk_offset`, `length`) and insert extra extent rows for split pieces; delete all extents referencing the old source chunks; delete the old source chunks; update the target tape to `active` with the new `next_seq`; if another tape was used, update the source tape to `blank` with `next_seq = 1`, `state_before_missing = NULL`, `updated_ns = now`. Commit.
-11. Remove scratch. If another tape was the destination, load the source, erase it, and write a fresh header with its original UUID/barcode/capacity/created time (the source is now physically header-only and `blank`).
-
-Safety invariant: the source tape is never erased until live bytes have been written to the destination and new extent locations committed; for same-tape reclaim, all live bytes are staged in scratch before erase, so the source is never the only copy while being erased. Reclaim never updates or deletes `versions` rows; dead versions simply lose their extents when old chunks are removed.
+Safety invariant: a failure at any stage leaves at least one recoverable copy of every live file; source data is never erased while it is the only copy, and index mappings only switch to a verified, synced destination. Reclaim never updates/deletes `versions` rows; dead versions lose extents when old chunks are removed.
 
 ## Persistent job queue
 
@@ -264,12 +253,13 @@ Jobs live in `jobs` (schema v2). `JobKind` values, priorities, and `target_id` m
 - **Enqueue (`requestJob` / `jobs.enqueue`):** deduplicates by `(kind, target_id)` (NULL-safe for `NULL` targets) among jobs in `pending` or `running`; if one exists its id is returned. Otherwise inserts a `pending` job with `priority = priorityFor(kind)`, `attempts = 0`, `last_error = NULL`, `created_ns = updated_ns = now`.
 - **Take (`jobs.takeNext`):** in a transaction, selects the lowest `priority`, breaking ties by lowest `id` (FIFO), sets it to `running`, increments `attempts`, updates `updated_ns`, commits, and returns it.
 - **Execute (`Core.runPendingJobs`):** takes up to `limit` jobs and dispatches via `TapeEngine.executeJob`: recall -> `recallVersion`; seal_pressure/seal_idle -> `sealEligible`; reclaim -> `reclaimTape`; inventory -> `scanInventory`; tape_init -> `initializeTapeById`. On success the job is marked `done` with `last_error = NULL`. On error the job is marked `failed` with `last_error = @errorName(err)` and the error is returned immediately; failed jobs are not retried automatically (a new request enqueues a fresh job).
-- **Recovery:** `Core.open` with a tape backend calls `jobs.recoverInterrupted`, which resets any `running` jobs back to `pending` (`updated_ns = now`, `attempts` preserved). `pending`, `done`, and `failed` jobs are unchanged.
-- `Core.initializeTape` and `Core.ensureRecalled` enqueue a job and wait for it (`waitForJob` runs pending jobs one at a time; a failed job's `last_error` is mapped back to the matching `Core` error name, or `JobFailed` if unknown).
-- `Core.runMaintenance(now_ns)` enqueues `seal_pressure` if staging usage `>= staging_high_watermark_bytes` (default `maxInt(u64)`, effectively disabled), enqueues `seal_idle` if any staged version is idle, drains pending jobs, computes `reclaimCandidates`, enqueues one `reclaim` job per candidate, and drains again.
+- **Recovery:** `Core.open` with a tape backend calls `jobs.recoverInterrupted`: pending/running `tape_init` and `reclaim` jobs are marked failed with `last_error = "Interrupted"` (never blindly replayed); other running jobs reset to `pending` (`updated_ns = now`, `attempts` preserved). `Core.open` also reconciles stale handles (see schema/handle notes), then `recoverReclaiming` resumes reclaim cleanup.
+- `Core.initializeTape` and `Core.ensureRecalled` enqueue a job and wait for it (`waitForJob` runs pending jobs one at a time; a failed job's `last_error` is mapped back to the matching `Core` error name, or `JobFailed` if unknown). If `initializeTape` returns an error (for example a higher-priority job failed first), it cancels its pending `tape_init` job (`last_error = "Cancelled"`) so maintenance/restart cannot erase later.
+- `Core.runMaintenance(now_ns)` enqueues `seal_pressure` if staging usage `>= staging_high_watermark_bytes` (default `maxInt(u64)`, effectively disabled), enqueues `seal_idle` if any staged version is idle, drains pending jobs, computes `reclaimCandidates`, enqueues one `reclaim` job per candidate, and drains again. `ReclaimDeferred` failures are deferred so other eligible maintenance work continues.
 
 ## Current limitations and notes
 
 - Format v1 has no end-of-data marker: end of data is the end of the record stream. Appending after a reopen simply continues after the last record; `next_seq` is tracked in the index.
 - The engine does not currently inspect the physical header to classify a cartridge as `foreign` or `bad` during inventory scanning; those states are represented in the schema and honored by recall/sealing/reclaim, and can only be entered by administrative/index actions in Phase 1B.
-- A reclaim interrupted hard (process death) can leave a tape in `reclaiming`; the pending job is recovered as described above, but Phase 1B does not add a separate automatic reclaiming-state reset path.
+- A reclaim interrupted hard (process death) leaves the source `reclaiming`; on restart `recoverReclaiming` resets uncommitted reclaims to `needs_reclaim` and resumes post-commit erase/header/sync cleanup. Interrupted `tape_init`/`reclaim` jobs are failed rather than replayed.
+- Header/barcode identity is validated for indexed cartridges before destructive operations; unformatted indexed cartridges with unknown prewritten media are refused rather than erased.

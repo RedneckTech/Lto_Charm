@@ -1,5 +1,6 @@
 const std = @import("std");
 const TapePolicy = @import("../tape/engine.zig").TapePolicy;
+const tape_format = @import("../tape/format.zig");
 const test_support = @import("../test_support.zig");
 
 const max_config_bytes: usize = 256 * 1024;
@@ -937,12 +938,49 @@ fn parseImpl(gpa: std.mem.Allocator, text: []const u8, failure: ?*Failure) Parse
                 return fail(failure, 0, "scsi backend requires exactly one of drive_serial or drive_path", error.InvalidCombination);
             }
         }
+        // SCSI logical records are bounded by max_record_bytes. The engine
+        // clamps chunk payloads to maxInt(u32), and a formatted chunk record
+        // adds CHUNK_OVERHEAD (56) bytes.
+        const effective_chunk_payload = @min(
+            cfg.policy.chunk_target_bytes,
+            @as(u64, std.math.maxInt(u32)),
+        );
+        const chunk_record_len = std.math.add(
+            u64,
+            effective_chunk_payload,
+            @as(u64, @intCast(tape_format.CHUNK_OVERHEAD)),
+        ) catch {
+            return fail(failure, 0, "formatted chunk record size overflows", error.InvalidCombination);
+        };
+        if (chunk_record_len > @as(u64, @intCast(cfg.tape.max_record_bytes))) {
+            return fail(
+                failure,
+                0,
+                "max_record_bytes must be at least chunk_target_bytes + 56 (formatted chunk record)",
+                error.InvalidCombination,
+            );
+        }
     } else {
         if (cfg.tape.slots.len < 1 or cfg.tape.slots.len > 256) {
             return fail(failure, 0, "emulator requires 1..256 slots", error.InvalidRange);
         }
         if (cfg.tape.tape_capacity_bytes == 0) {
             return fail(failure, 0, "emulator tape_capacity_bytes must be positive", error.InvalidRange);
+        }
+        for (cfg.tape.slots) |slot| {
+            if (slot.len == 0 or std.mem.eql(u8, slot, "-")) continue;
+            if (slot.len > tape_format.MAX_BARCODE_BYTES) {
+                return fail(failure, 0, "slot barcode exceeds 1024 bytes", error.InvalidRange);
+            }
+            const header_len: u64 = @intCast(tape_format.headerRecordLen(slot.len));
+            if (header_len > cfg.tape.tape_capacity_bytes) {
+                return fail(
+                    failure,
+                    0,
+                    "tape_capacity_bytes is too small for the formatted header record (needs at least 78 + barcode length)",
+                    error.InvalidCombination,
+                );
+            }
         }
     }
     if (cfg.policy.staging_low_watermark_percent > cfg.policy.staging_high_watermark_percent) {
@@ -1388,4 +1426,69 @@ test "appliance config: rejects malformed and invalid configs with line numbers"
     }
     try std.testing.expectEqual(@as(usize, 0), failure.line);
     try std.testing.expect(failure.message.len > 0);
+}
+
+test "appliance config: validates SCSI record bounds and emulator header capacity" {
+    const alloc = std.testing.allocator;
+    // SCSI exact fit: chunk_target_bytes + 56 bytes CHUNK_OVERHEAD == max_record_bytes.
+    {
+        var failure = Failure{};
+        const exact = "[tape]\nbackend = \"scsi\"\nmax_record_bytes = 1000\n[policy]\nchunk_target_bytes = 944\n";
+        var cfg = try Config.parse(alloc, exact, &failure);
+        cfg.deinit();
+        try std.testing.expectEqual(@as(usize, 0), failure.line);
+    }
+    // One byte over is rejected with a clear message.
+    {
+        var failure = Failure{};
+        const over = "[tape]\nbackend = \"scsi\"\nmax_record_bytes = 1000\n[policy]\nchunk_target_bytes = 945\n";
+        try std.testing.expectError(error.InvalidCombination, Config.parse(alloc, over, &failure));
+        try std.testing.expect(std.mem.indexOf(u8, failure.message, "56") != null);
+        try std.testing.expect(std.mem.indexOf(u8, failure.message, "max_record_bytes") != null);
+    }
+    // Extreme chunk_target values are clamped to u32 and rejected safely without overflow.
+    {
+        var failure = Failure{};
+        const extreme = "[tape]\nbackend = \"scsi\"\nmax_record_bytes = 4294967295\n[policy]\nchunk_target_bytes = 18446744073709551615\n";
+        try std.testing.expectError(error.InvalidCombination, Config.parse(alloc, extreme, &failure));
+        try std.testing.expect(failure.message.len > 0);
+    }
+    {
+        var failure = Failure{};
+        const tiny = "[tape]\nbackend = \"scsi\"\nmax_record_bytes = 4\n[policy]\nchunk_target_bytes = 1\n";
+        try std.testing.expectError(error.InvalidCombination, Config.parse(alloc, tiny, &failure));
+    }
+    // Emulator ignores SCSI max_record_bytes bounds.
+    {
+        var failure = Failure{};
+        const emu = "[tape]\nbackend = \"emulator\"\nslots = [\"T1\"]\nmax_record_bytes = 4\ntape_capacity_bytes = 1000\n[policy]\nchunk_target_bytes = 999999999999\n";
+        var cfg = try Config.parse(alloc, emu, &failure);
+        cfg.deinit();
+    }
+    // Emulator capacity must fit the actual barcode-dependent header record.
+    {
+        var failure = Failure{};
+        // barcode "ABC" length 3 -> headerRecordLen = 78 + 3 = 81.
+        const exact = "[tape]\nbackend = \"emulator\"\nslots = [\"ABC\"]\ntape_capacity_bytes = 81\n";
+        var cfg = try Config.parse(alloc, exact, &failure);
+        cfg.deinit();
+    }
+    {
+        var failure = Failure{};
+        const too_small = "[tape]\nbackend = \"emulator\"\nslots = [\"ABC\"]\ntape_capacity_bytes = 80\n";
+        try std.testing.expectError(error.InvalidCombination, Config.parse(alloc, too_small, &failure));
+        try std.testing.expect(std.mem.indexOf(u8, failure.message, "header record") != null);
+    }
+    {
+        var long_slot: [1025]u8 = undefined;
+        @memset(&long_slot, 'a');
+        var long_buf: [1200]u8 = undefined;
+        const text = try std.fmt.bufPrint(
+            &long_buf,
+            "[tape]\nbackend = \"emulator\"\nslots = [\"{s}\"]\ntape_capacity_bytes = 100000\n",
+            .{long_slot[0..]},
+        );
+        var failure = Failure{};
+        try std.testing.expectError(error.InvalidRange, Config.parse(alloc, text, &failure));
+    }
 }

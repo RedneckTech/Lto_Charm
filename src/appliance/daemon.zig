@@ -179,6 +179,7 @@ const ServeGuard = struct {
     mount: *Mount,
     server: *Server,
     serve_err: *?anyerror,
+    done: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     stopped: bool = false,
 
@@ -186,6 +187,7 @@ const ServeGuard = struct {
         guard.server.serve() catch |err| {
             guard.serve_err.* = err;
         };
+        guard.done.store(true, .release);
     }
 
     fn stop(self: *ServeGuard) void {
@@ -196,6 +198,14 @@ const ServeGuard = struct {
         self.server.deinit();
     }
 };
+
+fn finishServeOutcome(intentional_stop: bool, serve_err: ?anyerror, server_done: bool) !void {
+    if (serve_err) |err| {
+        if (!intentional_stop) return err;
+        return;
+    }
+    if (!intentional_stop and server_done) return error.FuseServerExited;
+}
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, cfg: *const config.Config, options: RunOptions) !void {
     // Only reset the process-wide flag when this invocation owns signal
@@ -281,13 +291,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, cfg: *const config.Config, option
     var last_maint = now;
     const poll_ms: i32 = 100;
     const maint_interval_ns: i64 = @as(i64, cfg.daemon.maintenance_interval_ms) * 1_000_000;
-    while (!shouldStop(options)) {
+    while (!shouldStop(options) and !guard.done.load(.acquire)) {
         const now1 = nowNs(io);
         _ = control.serveOnce(&api_inst, poll_ms, now1) catch |err| {
             logger.write("control_error", @errorName(err), now1);
-            continue;
         };
         const now2 = nowNs(io);
+        if (guard.done.load(.acquire)) break;
         if (!state.paused.load(.acquire) and now2 - last_maint >= maint_interval_ns) {
             fs.lockCore();
             const result = core.runMaintenance(now2);
@@ -297,11 +307,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, cfg: *const config.Config, option
         }
     }
 
+    const intentional_stop = shouldStop(options);
     logger.write("daemon_stop", "", nowNs(io));
+    const server_done = guard.done.load(.acquire);
     guard.stop();
     if (serve_err) |err| {
         logger.write("fuse_error", @errorName(err), nowNs(io));
+    } else if (!intentional_stop and server_done) {
+        logger.write("fuse_error", "UnexpectedServerExit", nowNs(io));
     }
+    try finishServeOutcome(intentional_stop, serve_err, server_done);
 }
 
 test "appliance daemon: emulator tape setup from config initializes backend and cleans up" {
@@ -360,4 +375,55 @@ test "appliance daemon: emulator tape setup from config initializes backend and 
     try std.testing.expect(setup.emulator != null);
     try std.testing.expect(setup.scsi == null);
     try std.testing.expect(setup.admin == null);
+}
+
+test "appliance daemon: early startup failure returns without mounting" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_dir = try test_support.tmpPath(alloc, &tmp, "state");
+    defer alloc.free(state_dir);
+    const staging_dir = try test_support.tmpPath(alloc, &tmp, "staging");
+    defer alloc.free(staging_dir);
+    const mount_point = try test_support.tmpPath(alloc, &tmp, "missing-mount");
+    defer alloc.free(mount_point);
+    const socket_path = try std.fmt.allocPrint(alloc, "/tmp/lto-daemon-early-{d}.sock", .{std.os.linux.getpid()});
+    defer alloc.free(socket_path);
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    const log_path = try test_support.tmpPath(alloc, &tmp, "daemon.log");
+    defer alloc.free(log_path);
+    try tmp.dir.createDir(io, "state", .default_dir);
+    try tmp.dir.createDir(io, "staging", .default_dir);
+
+    const text = try std.fmt.allocPrint(
+        alloc,
+        \\[paths]
+        \\mount_point = "{s}"
+        \\state_dir = "{s}"
+        \\staging_dir = "{s}"
+        \\control_socket = "{s}"
+        \\log_file = "{s}"
+        \\[tape]
+        \\backend = "emulator"
+        \\slots = ["T1"]
+        \\
+    ,
+        .{ mount_point, state_dir, staging_dir, socket_path, log_path },
+    );
+    defer alloc.free(text);
+    var cfg = try config.Config.parse(alloc, text, null);
+    defer cfg.deinit();
+    try std.testing.expectError(
+        error.MountPointUnavailable,
+        run(io, alloc, &cfg, .{ .install_signals = false }),
+    );
+}
+
+test "appliance daemon: serve outcome distinguishes intentional stop and unexpected exit" {
+    try finishServeOutcome(true, null, true);
+    try finishServeOutcome(true, error.FuseReadFailed, true);
+    try finishServeOutcome(false, null, false);
+    try std.testing.expectError(error.FuseServerExited, finishServeOutcome(false, null, true));
+    try std.testing.expectError(error.FuseReadFailed, finishServeOutcome(false, error.FuseReadFailed, true));
 }

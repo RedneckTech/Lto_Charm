@@ -96,7 +96,14 @@ CREATE INDEX open_handles_inode ON open_handles(inode_id);
 - Handles from a previous process cannot outlive it; every `Core.open` runs
   `DELETE FROM open_handles` after opening/migrating the index, so stale rows
   are cleared at startup. The open-handle id counter is not reset by that
-  delete (`AUTOINCREMENT` keeps increasing).
+  delete (`AUTOINCREMENT` keeps increasing). After clearing stale rows,
+  `Core.open` reconciles restart state in one idempotent pass: zero-link
+  regular-file inodes left by unlink/rename-while-open are finalized (all
+  versions marked dead, inode deleted, staging blobs removed); archived
+  versions with `staged_copy = 1` have their disposable clean recall copies
+  evicted and the flag cleared; linked staged (dirty) versions and staging
+  scratch blobs are preserved. Repeated reopens are no-ops for reconciled
+  state.
 - `Core.openHandle` inserts `(inode_id, flags)` and returns the new row id as
   the handle id; `Core.getHandle` selects `id, inode_id, flags`;
   `Core.closeHandle` deletes the row in a transaction and then performs

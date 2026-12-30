@@ -34,15 +34,20 @@ drive_serial = "REPLACE-WITH-DRIVE-SERIAL"
 timeout_ms = 60000
 erase_timeout_ms = 14400000
 max_block_bytes = 1048576
+# SCSI maximum logical record size; must be >= chunk_target_bytes + 56
+# (formatted chunk overhead). Emulator ignores this bound.
 max_record_bytes = 67112960
 # Emulator backend example (uncomment and set backend = "emulator" above):
 # emulator_dir = "/var/lib/lto_charm/emulator"
 # slots = ["T1", "T2"]
+# Emulator capacity must fit the formatted header record for each labelled
+# barcode (78 + barcode length bytes).
 slots = ["T1"]
 tape_capacity_bytes = 800000000000
 
 [policy]
-# Target size of each tape chunk before rolling over to a new chunk.
+# Target size of each tape chunk before rolling over to a new chunk. For SCSI
+# this plus 56 bytes of chunk-record overhead must fit max_record_bytes.
 chunk_target_bytes = 67108864
 # Seal an idle tape after this many seconds.
 seal_idle_seconds = 900

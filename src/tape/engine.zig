@@ -142,26 +142,43 @@ pub const TapeEngine = struct {
         try idx.db.commit();
     }
 
+    /// Repairs tapes left in `reclaiming` by an interrupted process. A tape
+    /// that still has chunks belonged to an uncommitted reclaim and returns to
+    /// `needs_reclaim`. A committed reclaim leaves no chunks on the source tape
+    /// and only needs its erase/header/sync cleanup finished, which is safe to
+    /// retry across restarts. Cleanup failures leave the tape `reclaiming`
+    /// (never reusable as blank) for a later retry.
     pub fn recoverReclaiming(self: *TapeEngine, idx: *Index, now_ns: i64) !usize {
-        _ = self;
-        try idx.db.begin();
-        errdefer idx.db.rollback();
-
-        var changed: i64 = 0;
+        var ids: std.ArrayList(u64) = .empty;
+        defer ids.deinit(self.gpa);
         {
-            var update = try idx.db.prepare(
-                "UPDATE tapes SET state = ?2, updated_ns = ?3 WHERE state = ?1",
+            var select = try idx.db.prepare(
+                "SELECT id FROM tapes WHERE state = ?1 ORDER BY id ASC",
             );
-            defer update.finalize();
-            try update.bindInt64(1, @intCast(@backingInt(types.TapeState.reclaiming)));
-            try update.bindInt64(2, @intCast(@backingInt(types.TapeState.needs_reclaim)));
-            try update.bindInt64(3, now_ns);
-            if (try update.step()) return error.Sqlite;
-            changed = idx.db.changes();
+            defer select.finalize();
+            try select.bindInt64(1, @intCast(@backingInt(types.TapeState.reclaiming)));
+            while (try select.step()) try ids.append(self.gpa, @intCast(select.columnInt64(0)));
         }
 
-        try idx.db.commit();
-        return @intCast(changed);
+        var changed: usize = 0;
+        for (ids.items) |tape_id| {
+            if (try self.countChunksOnTape(idx, tape_id) > 0) {
+                var update = try idx.db.prepare(
+                    "UPDATE tapes SET state = ?2, updated_ns = ?3 WHERE id = ?1 AND state = ?4",
+                );
+                defer update.finalize();
+                try update.bindInt64(1, @intCast(tape_id));
+                try update.bindInt64(2, @intCast(@backingInt(types.TapeState.needs_reclaim)));
+                try update.bindInt64(3, now_ns);
+                try update.bindInt64(4, @intCast(@backingInt(types.TapeState.reclaiming)));
+                if (try update.step()) return error.Sqlite;
+                if (idx.db.changes() == 1) changed += 1;
+            } else {
+                self.finishReclaimCleanup(idx, tape_id, now_ns) catch continue;
+                changed += 1;
+            }
+        }
+        return changed;
     }
 
     pub fn initializeTape(self: *TapeEngine, idx: *Index, barcode: []const u8, now_ns: i64) !void {
@@ -181,9 +198,14 @@ pub const TapeEngine = struct {
     }
 
     pub fn initializeTapeById(self: *TapeEngine, idx: *Index, tape_id: u64, now_ns: i64) !void {
-        const Row = struct { barcode: []u8, state: types.TapeState, slot: ?u32 };
+        const Row = struct {
+            barcode: []u8,
+            state: types.TapeState,
+            slot: ?u32,
+            tape_uuid: ?[16]u8,
+        };
         const row: Row = blk: {
-            var select = try idx.db.prepare("SELECT barcode, state, slot FROM tapes WHERE id = ?1");
+            var select = try idx.db.prepare("SELECT barcode, state, slot, tape_uuid FROM tapes WHERE id = ?1");
             defer select.finalize();
             try select.bindInt64(1, @intCast(tape_id));
             if (!try select.step()) return error.TapeNotFound;
@@ -191,20 +213,71 @@ pub const TapeEngine = struct {
             errdefer self.gpa.free(barcode);
             const state = try stateFromInt(select.columnInt64(1));
             const slot: ?u32 = if (select.columnIsNull(2)) null else @intCast(select.columnInt64(2));
-            break :blk .{ .barcode = barcode, .state = state, .slot = slot };
+            const uuid: ?[16]u8 = blk_uuid: {
+                if (select.columnIsNull(3)) break :blk_uuid null;
+                const blob = select.columnBlob(3);
+                if (blob.len != 16) break :blk_uuid null;
+                var parsed: [16]u8 = undefined;
+                @memcpy(&parsed, blob);
+                break :blk_uuid parsed;
+            };
+            break :blk .{ .barcode = barcode, .state = state, .slot = slot, .tape_uuid = uuid };
         };
         defer self.gpa.free(row.barcode);
 
         if (row.state == .missing) return error.TapeMissing;
         const slot = row.slot orelse return error.TapeMissing;
 
+        var meta_key_buf: [64]u8 = undefined;
+        const meta_key = try initPendingMetaKey(tape_id, &meta_key_buf);
+        const pending_uuid = try loadPendingInitUuid(idx, meta_key);
+
         try self.ensureLoadedTape(slot, row.barcode);
-        try self.backend.erase();
-
-        var tape_uuid: [16]u8 = undefined;
-        self.io.random(&tape_uuid);
-
+        const record = self.backend.readRecordAt(self.gpa, 0) catch |err| switch (err) {
+            error.RecordNotFound => null,
+            else => return err,
+        };
+        if (record) |bytes| {
+            defer self.gpa.free(bytes);
+            if (row.state == .unformatted or row.tape_uuid == null) {
+                // Unknown prewritten media is refused unless it is the valid
+                // header of our own interrupted initialization.
+                if (pending_uuid) |pending| {
+                    const header = format.decodeHeader(bytes) catch return error.TapeIdentityMismatch;
+                    if (!std.mem.eql(u8, header.barcode, row.barcode) or
+                        !std.mem.eql(u8, &header.tape_uuid, &pending))
+                    {
+                        return error.TapeIdentityMismatch;
+                    }
+                } else {
+                    return error.TapeUnknownMedia;
+                }
+            } else {
+                const header = format.decodeHeader(bytes) catch return error.TapeIdentityMismatch;
+                if (!std.mem.eql(u8, header.barcode, row.barcode)) return error.TapeIdentityMismatch;
+                const matches_row = std.mem.eql(u8, &header.tape_uuid, &row.tape_uuid.?);
+                const matches_pending = if (pending_uuid) |pending|
+                    std.mem.eql(u8, &header.tape_uuid, &pending)
+                else
+                    false;
+                if (!matches_row and !matches_pending) return error.TapeIdentityMismatch;
+            }
+        } else if ((row.state != .unformatted and row.tape_uuid != null) and pending_uuid == null) {
+            return error.TapeIdentityMismatch;
+        }
+        try self.ensureNoLiveExtentsOnTape(idx, tape_id);
         const capacity = try self.backend.capacityBytes();
+        const header_len: u64 = @intCast(format.headerRecordLen(row.barcode.len));
+        if (capacity < header_len) return error.TapeTooSmall;
+        // Reuse a pending identity across retries so media written by an
+        // earlier failed attempt always continues to match the pending key.
+        var tape_uuid: [16]u8 = undefined;
+        if (pending_uuid) |pending| {
+            tape_uuid = pending;
+        } else {
+            self.io.random(&tape_uuid);
+            try setPendingInitUuid(idx, meta_key, tape_uuid);
+        }
         const encoded = try format.encodeHeader(self.gpa, .{
             .tape_uuid = tape_uuid,
             .barcode = row.barcode,
@@ -212,7 +285,12 @@ pub const TapeEngine = struct {
             .created_ns = now_ns,
         });
         defer self.gpa.free(encoded);
+        // Final pre-erase guard after all validation, capacity, and header
+        // encoding checks.
+        try self.ensureNoLiveExtentsOnTape(idx, tape_id);
+        try self.backend.erase();
         _ = try self.backend.writeRecord(encoded);
+        try self.backend.sync();
 
         try idx.db.begin();
         errdefer idx.db.rollback();
@@ -248,6 +326,7 @@ pub const TapeEngine = struct {
             if (try update.step()) return error.Sqlite;
             if (idx.db.changes() != 1) return error.TapeNotFound;
         }
+        try deletePendingInitUuidTx(idx, meta_key);
 
         try idx.db.commit();
     }
@@ -352,7 +431,8 @@ pub const TapeEngine = struct {
             while (pos < cand.size) {
                 const remaining = cand.size - pos;
                 const len: usize = @intCast(@min(@as(u64, SCAN_BLOCK_BYTES), remaining));
-                _ = try staging.readAt(cand.version_id, pos, block_buf[0..len]);
+                const got = try staging.readAt(cand.version_id, pos, block_buf[0..len]);
+                if (got != len) return error.StagingDataMissing;
                 if (!allZero(block_buf[0..len])) {
                     try batch.appendBlock(cand.version_id, pos, block_buf[0..len]);
                 }
@@ -360,6 +440,7 @@ pub const TapeEngine = struct {
             }
         }
         if (batch.buf.items.len > 0) try batch.flushChunk();
+        if (batch.current_tape != null) try self.backend.sync();
         try batch.commit(staging, selected);
     }
 
@@ -450,64 +531,97 @@ pub const TapeEngine = struct {
             .staged => return,
             .dead => return error.InvalidState,
             .archived => {
-                if (info.staged_copy) return;
+                if (info.staged_copy) {
+                    const max_end = try versionMaxExtentEnd(idx, version_id);
+                    const blob_size = try staging.size(version_id);
+                    if (max_end == 0 or blob_size >= max_end) return;
+                    // Invalid disposable clean copy: drop it and rebuild.
+                    try idx.db.begin();
+                    errdefer idx.db.rollback();
+                    try namespace.setStagedCopy(idx, version_id, false);
+                    try idx.db.commit();
+                    try staging.remove(version_id);
+                }
             },
         }
 
         errdefer staging.remove(version_id) catch {};
+        // Reconstruct in fresh storage; remove any stale partial blob first.
+        try staging.remove(version_id);
 
         {
             var select = try idx.db.prepare(
                 \\SELECT e.logical_offset, e.length, e.chunk_offset,
-                \\       c.tape_offset, c.seq, c.payload_len, c.checksum,
+                \\       c.id, c.tape_offset, c.seq, c.payload_len, c.checksum,
                 \\       t.state, t.slot, t.barcode
                 \\FROM extents e
                 \\JOIN chunks c ON c.id = e.chunk_id
                 \\JOIN tapes t ON t.id = c.tape_id
                 \\WHERE e.version_id = ?1
-                \\ORDER BY e.logical_offset ASC, e.id ASC
+                \\ORDER BY c.id ASC, e.logical_offset ASC, e.id ASC
             );
             defer select.finalize();
             try select.bindInt64(1, @intCast(version_id));
+
+            var record: ?[]u8 = null;
+            defer if (record) |r| self.gpa.free(r);
+            var payload: []const u8 = &.{};
+            var current_chunk_id: ?u64 = null;
 
             while (try select.step()) {
                 const logical_offset: u64 = @intCast(select.columnInt64(0));
                 const length: u64 = @intCast(select.columnInt64(1));
                 const chunk_offset: u64 = @intCast(select.columnInt64(2));
-                const tape_offset: u64 = @intCast(select.columnInt64(3));
-                const chunk_seq: u64 = @intCast(select.columnInt64(4));
-                const payload_len: u64 = @intCast(select.columnInt64(5));
-                const checksum_blob = select.columnBlob(6);
-                var checksum: [format.CHECKSUM_BYTES]u8 = undefined;
-                if (checksum_blob.len != checksum.len) return error.ChecksumMismatch;
-                @memcpy(&checksum, checksum_blob);
-                const tape_state = try stateFromInt(select.columnInt64(7));
-                if (tape_state == .missing or select.columnIsNull(8)) return error.TapeMissing;
-                const slot: u32 = @intCast(select.columnInt64(8));
-                switch (tape_state) {
-                    .foreign, .unformatted, .bad, .blank => return error.TapeUnavailable,
-                    .active, .full, .needs_reclaim, .reclaiming => {},
-                    .missing => unreachable,
-                }
-                const barcode = select.columnText(9);
-
-                try self.ensureLoadedTape(slot, barcode);
-
-                const record = try self.backend.readRecordAt(self.gpa, tape_offset);
-                defer self.gpa.free(record);
-                const decoded = try format.decodeChunkRecord(record);
-                if (decoded.seq != chunk_seq) return error.ChecksumMismatch;
-                if (decoded.payload.len != payload_len) return error.ChecksumMismatch;
-                if (!std.mem.eql(u8, &format.payloadHash(decoded.payload), &checksum)) {
-                    return error.ChecksumMismatch;
-                }
-                if (chunk_offset > decoded.payload.len or length > decoded.payload.len - chunk_offset) {
+                const chunk_id: u64 = @intCast(select.columnInt64(3));
+                if (logical_offset > info.size or length > info.size - logical_offset) {
                     return error.InvalidRecord;
                 }
-                const slice = decoded.payload[@intCast(chunk_offset)..][0..@intCast(length)];
+
+                if (current_chunk_id == null or current_chunk_id.? != chunk_id) {
+                    if (record) |old| self.gpa.free(old);
+                    record = null;
+                    const tape_offset: u64 = @intCast(select.columnInt64(4));
+                    const chunk_seq: u64 = @intCast(select.columnInt64(5));
+                    const payload_len: u64 = @intCast(select.columnInt64(6));
+                    const checksum_blob = select.columnBlob(7);
+                    if (checksum_blob.len != format.CHECKSUM_BYTES) return error.ChecksumMismatch;
+                    var checksum: [format.CHECKSUM_BYTES]u8 = undefined;
+                    @memcpy(&checksum, checksum_blob);
+                    const tape_state = try stateFromInt(select.columnInt64(8));
+                    if (tape_state == .missing or select.columnIsNull(9)) return error.TapeMissing;
+                    const slot: u32 = @intCast(select.columnInt64(9));
+                    switch (tape_state) {
+                        .foreign, .unformatted, .bad, .blank => return error.TapeUnavailable,
+                        .active, .full, .needs_reclaim, .reclaiming => {},
+                        .missing => unreachable,
+                    }
+                    const barcode = select.columnText(10);
+                    try self.ensureLoadedTape(slot, barcode);
+
+                    const loaded = try self.backend.readRecordAt(self.gpa, tape_offset);
+                    record = loaded;
+                    const decoded = try format.decodeChunkRecord(loaded);
+                    if (decoded.seq != chunk_seq) return error.ChecksumMismatch;
+                    if (decoded.payload.len != payload_len) return error.ChecksumMismatch;
+                    if (!std.mem.eql(u8, &format.payloadHash(decoded.payload), &checksum)) {
+                        return error.ChecksumMismatch;
+                    }
+                    payload = decoded.payload;
+                    current_chunk_id = chunk_id;
+                }
+
+                if (chunk_offset > payload.len or length > payload.len - chunk_offset) {
+                    return error.InvalidRecord;
+                }
+                const slice = payload[@intCast(chunk_offset)..][0..@intCast(length)];
                 try staging.writeAt(version_id, logical_offset, slice);
             }
         }
+
+        // Materialize full logical size, including zero-only and trailing
+        // sparse/empty regions; publish the clean copy only after validating it.
+        try staging.truncate(version_id, info.size);
+        if (try staging.size(version_id) != info.size) return error.StagingDataMissing;
 
         try idx.db.begin();
         errdefer idx.db.rollback();
@@ -532,14 +646,42 @@ pub const TapeEngine = struct {
     ) !u64 {
         const target = try namespace.requireFileTarget(idx, inode_id);
         const old_version_id = target.version_id;
-        const info = try namespace.getVersionInfo(idx, old_version_id);
+        var info = try namespace.getVersionInfo(idx, old_version_id);
         switch (info.state) {
-            .staged => return old_version_id,
+            .staged => {
+                if (info.size > 0 and try staging.size(old_version_id) < info.size) {
+                    return error.StagingDataMissing;
+                }
+                return old_version_id;
+            },
             .dead => return error.InvalidState,
             .archived => {
+                if (info.staged_copy) {
+                    const max_end = try versionMaxExtentEnd(idx, old_version_id);
+                    if (max_end != 0 and try staging.size(old_version_id) < max_end) {
+                        try idx.db.begin();
+                        errdefer idx.db.rollback();
+                        try namespace.setStagedCopy(idx, old_version_id, false);
+                        try idx.db.commit();
+                        try staging.remove(old_version_id);
+                        info = try namespace.getVersionInfo(idx, old_version_id);
+                    }
+                }
                 if (!info.staged_copy) {
                     try self.recallVersion(idx, staging, old_version_id, now_ns);
+                    info = try namespace.getVersionInfo(idx, old_version_id);
                 }
+                // Editing requires the authoritative staged blob to cover the
+                // full logical size. Materialize implied sparse zeros for old
+                // short clean recalls before promoting.
+                const max_end = try versionMaxExtentEnd(idx, old_version_id);
+                var blob_size = try staging.size(old_version_id);
+                if (max_end != 0 and blob_size < max_end) return error.StagingDataMissing;
+                if (blob_size < info.size) {
+                    try staging.truncate(old_version_id, info.size);
+                    blob_size = try staging.size(old_version_id);
+                }
+                if (blob_size < info.size) return error.StagingDataMissing;
             },
         }
 
@@ -582,7 +724,11 @@ pub const TapeEngine = struct {
         }
 
         errdefer staging.moveBlob(new_version_id, old_version_id) catch {};
+        try staging.remove(new_version_id);
         try staging.moveBlob(old_version_id, new_version_id);
+        if (info.size > 0 and try staging.size(new_version_id) < info.size) {
+            return error.StagingDataMissing;
+        }
         try idx.db.commit();
         return new_version_id;
     }
@@ -649,44 +795,24 @@ pub const TapeEngine = struct {
         now_ns: i64,
     ) !void {
         const gpa = self.gpa;
-
-        const row: ReclaimRow = blk: {
-            var select = try idx.db.prepare(
-                \\SELECT barcode, tape_uuid, state, capacity_bytes, slot, next_seq, created_ns
-                \\FROM tapes WHERE id = ?1
-            );
-            defer select.finalize();
-            try select.bindInt64(1, @intCast(tape_id));
-            if (!try select.step()) return error.TapeNotFound;
-            const barcode = try gpa.dupe(u8, select.columnText(0));
-            errdefer gpa.free(barcode);
-            const uuid: ?[16]u8 = blk_uuid: {
-                if (select.columnIsNull(1)) break :blk_uuid null;
-                const blob = select.columnBlob(1);
-                if (blob.len != 16) break :blk_uuid null;
-                var parsed: [16]u8 = undefined;
-                @memcpy(&parsed, blob);
-                break :blk_uuid parsed;
-            };
-            break :blk .{
-                .barcode = barcode,
-                .tape_uuid = uuid,
-                .state = try stateFromInt(select.columnInt64(2)),
-                .capacity_bytes = @intCast(select.columnInt64(3)),
-                .slot = if (select.columnIsNull(4)) null else @intCast(select.columnInt64(4)),
-                .next_seq = @intCast(select.columnInt64(5)),
-                .created_ns = select.columnInt64(6),
-            };
-        };
+        const row = try loadReclaimRow(gpa, idx, tape_id);
         defer gpa.free(row.barcode);
 
         if (row.state == .missing or row.slot == null) return error.TapeMissing;
+        if (row.state == .reclaiming) {
+            // A committed reclaim leaves no chunks on the source; finish its
+            // erase/header/sync cleanup instead of treating it as a new job.
+            if (try self.countChunksOnTape(idx, tape_id) == 0) {
+                return self.finishReclaimCleanup(idx, tape_id, now_ns);
+            }
+            return error.TapeNotReclaimable;
+        }
         switch (row.state) {
             .full, .needs_reclaim => {},
             else => return error.TapeNotReclaimable,
         }
+        if (row.tape_uuid == null) return error.InvalidState;
         const slot = row.slot.?;
-        const uuid = row.tape_uuid orelse return error.InvalidState;
         const previous_state = row.state;
 
         {
@@ -756,49 +882,16 @@ pub const TapeEngine = struct {
             }
         }
 
+        // No live data: remove dead chunk metadata while keeping the source
+        // reclaiming, then erase/header/sync through resumable cleanup.
         if (live.items.len == 0) {
-            try self.ensureLoadedTape(slot, row.barcode);
-            try self.backend.erase();
-            const header = try format.encodeHeader(gpa, .{
-                .tape_uuid = uuid,
-                .barcode = row.barcode,
-                .capacity_bytes = row.capacity_bytes,
-                .created_ns = row.created_ns,
-            });
-            defer gpa.free(header);
-            _ = try self.backend.writeRecord(header);
-
             try idx.db.begin();
             errdefer idx.db.rollback();
-            for (old_chunk_ids.items) |old_id| {
-                var del = try idx.db.prepare("DELETE FROM extents WHERE chunk_id = ?1");
-                defer del.finalize();
-                try del.bindInt64(1, @intCast(old_id));
-                if (try del.step()) return error.Sqlite;
-            }
-            for (old_chunk_ids.items) |old_id| {
-                var del = try idx.db.prepare("DELETE FROM chunks WHERE id = ?1");
-                defer del.finalize();
-                try del.bindInt64(1, @intCast(old_id));
-                if (try del.step()) return error.Sqlite;
-            }
-            {
-                var update = try idx.db.prepare(
-                    \\UPDATE tapes
-                    \\SET state = ?2, next_seq = 1, state_before_missing = NULL, updated_ns = ?3
-                    \\WHERE id = ?1
-                );
-                defer update.finalize();
-                try update.bindInt64(1, @intCast(tape_id));
-                try update.bindInt64(2, @intCast(@backingInt(types.TapeState.blank)));
-                try update.bindInt64(3, now_ns);
-                if (try update.step()) return error.Sqlite;
-                if (idx.db.changes() != 1) return error.TapeNotFound;
-            }
+            try deleteTapeChunkRows(idx, old_chunk_ids.items);
             try idx.db.commit();
             committed = true;
             staging.remove(scratch_id) catch {};
-            return;
+            return self.finishReclaimCleanup(idx, tape_id, now_ns);
         }
 
         // Stage every live extent into scratch, verifying each source chunk once.
@@ -806,6 +899,7 @@ pub const TapeEngine = struct {
         defer staged.deinit(gpa);
 
         try self.ensureLoadedTape(slot, row.barcode);
+        try self.validateLoadedTapeIdentity(idx, tape_id, row.barcode);
         try staging.remove(scratch_id);
         var scratch_offset: u64 = 0;
         {
@@ -892,7 +986,9 @@ pub const TapeEngine = struct {
             required_record_bytes += @intCast(format.chunkRecordLen(payload_len_usize));
         }
 
-        // Pick an appendable destination (active first, then blank by id).
+        // Pick an independent appendable destination (active first, then blank
+        // by id). Failed loads/identity/capacity checks simply reject a
+        // candidate; live data is never erased onto the same cartridge.
         var dest: ?DestTape = null;
         {
             var select = try idx.db.prepare(
@@ -908,6 +1004,7 @@ pub const TapeEngine = struct {
                 const cand_next_seq: u64 = @intCast(select.columnInt64(2));
                 const cand_barcode = select.columnText(3);
                 self.ensureLoadedTape(cand_slot, cand_barcode) catch continue;
+                self.validateLoadedTapeIdentity(idx, cand_id, cand_barcode) catch continue;
                 const remaining = self.backend.remainingBytes() catch continue;
                 if (remaining >= required_record_bytes) {
                     dest = .{ .id = cand_id, .slot = cand_slot, .next_seq = cand_next_seq };
@@ -915,59 +1012,28 @@ pub const TapeEngine = struct {
                 }
             }
         }
+        const target = dest orelse return error.ReclaimDeferred;
+        const target_next_seq_after = target.next_seq + @as(u64, @intCast(plan.items.len));
 
         var new_chunks: std.ArrayList(NewChunk) = .empty;
         defer new_chunks.deinit(gpa);
-
-        const same_tape = dest == null;
-        var target_id: u64 = tape_id;
-        var target_next_seq_after: u64 = 0;
-
-        if (dest) |target| {
-            target_id = target.id;
-            target_next_seq_after = target.next_seq + @as(u64, @intCast(plan.items.len));
-            try writeReclaimPlan(
-                gpa,
-                self.backend,
-                staging,
-                scratch_id,
-                target.id,
-                target.next_seq,
-                plan.items,
-                parts.items,
-                &new_chunks,
-            );
-        } else {
-            const header_len: u64 = @intCast(format.headerRecordLen(row.barcode.len));
-            if (row.capacity_bytes < header_len) return error.TapeTooSmall;
-            if (row.capacity_bytes - header_len < required_record_bytes) return error.TapeTooSmall;
-            const start_seq = row.next_seq;
-            target_id = tape_id;
-            target_next_seq_after = start_seq + @as(u64, @intCast(plan.items.len));
-            try self.ensureLoadedTape(slot, row.barcode);
-            try self.backend.erase();
-            const header = try format.encodeHeader(gpa, .{
-                .tape_uuid = uuid,
-                .barcode = row.barcode,
-                .capacity_bytes = row.capacity_bytes,
-                .created_ns = row.created_ns,
-            });
-            defer gpa.free(header);
-            _ = try self.backend.writeRecord(header);
-            try writeReclaimPlan(
-                gpa,
-                self.backend,
-                staging,
-                scratch_id,
-                target_id,
-                start_seq,
-                plan.items,
-                parts.items,
-                &new_chunks,
-            );
-        }
-
+        try writeReclaimPlan(
+            gpa,
+            self.backend,
+            staging,
+            scratch_id,
+            target.id,
+            target.next_seq,
+            plan.items,
+            parts.items,
+            &new_chunks,
+        );
         if (new_chunks.items.len != plan.items.len) return error.Sqlite;
+
+        // Verify every destination record and make the destination durable
+        // before committing replacement mappings.
+        try self.verifyReclaimDestination(new_chunks.items);
+        try self.backend.sync();
 
         try idx.db.begin();
         errdefer idx.db.rollback();
@@ -1026,76 +1092,155 @@ pub const TapeEngine = struct {
             part_i = j;
         }
 
-        // Remaining extents referencing old source chunks are dead; drop both.
-        for (old_chunk_ids.items) |old_id| {
-            var del = try idx.db.prepare("DELETE FROM extents WHERE chunk_id = ?1");
-            defer del.finalize();
-            try del.bindInt64(1, @intCast(old_id));
-            if (try del.step()) return error.Sqlite;
-        }
-        for (old_chunk_ids.items) |old_id| {
-            var del = try idx.db.prepare("DELETE FROM chunks WHERE id = ?1");
-            defer del.finalize();
-            try del.bindInt64(1, @intCast(old_id));
-            if (try del.step()) return error.Sqlite;
-        }
-
-        if (same_tape) {
+        // Old source chunks are now unreferenced (live mappings moved); drop
+        // remaining dead extents and chunk rows. The source tape row stays
+        // reclaiming until its physical cleanup succeeds.
+        try deleteTapeChunkRows(idx, old_chunk_ids.items);
+        {
             var update = try idx.db.prepare(
                 "UPDATE tapes SET state = ?2, next_seq = ?3, updated_ns = ?4 WHERE id = ?1",
             );
             defer update.finalize();
-            try update.bindInt64(1, @intCast(tape_id));
+            try update.bindInt64(1, @intCast(target.id));
             try update.bindInt64(2, @intCast(@backingInt(types.TapeState.active)));
             try update.bindInt64(3, @intCast(target_next_seq_after));
             try update.bindInt64(4, now_ns);
             if (try update.step()) return error.Sqlite;
             if (idx.db.changes() != 1) return error.TapeNotFound;
-        } else {
-            {
-                var update = try idx.db.prepare(
-                    "UPDATE tapes SET state = ?2, next_seq = ?3, updated_ns = ?4 WHERE id = ?1",
-                );
-                defer update.finalize();
-                try update.bindInt64(1, @intCast(target_id));
-                try update.bindInt64(2, @intCast(@backingInt(types.TapeState.active)));
-                try update.bindInt64(3, @intCast(target_next_seq_after));
-                try update.bindInt64(4, now_ns);
-                if (try update.step()) return error.Sqlite;
-                if (idx.db.changes() != 1) return error.TapeNotFound;
-            }
-            {
-                var update = try idx.db.prepare(
-                    \\UPDATE tapes
-                    \\SET state = ?2, next_seq = 1, state_before_missing = NULL, updated_ns = ?3
-                    \\WHERE id = ?1
-                );
-                defer update.finalize();
-                try update.bindInt64(1, @intCast(tape_id));
-                try update.bindInt64(2, @intCast(@backingInt(types.TapeState.blank)));
-                try update.bindInt64(3, now_ns);
-                if (try update.step()) return error.Sqlite;
-                if (idx.db.changes() != 1) return error.TapeNotFound;
-            }
         }
 
         try idx.db.commit();
         committed = true;
+        staging.remove(scratch_id) catch {};
 
-        try staging.remove(scratch_id);
+        try self.finishReclaimCleanup(idx, tape_id, now_ns);
+    }
 
-        if (!same_tape) {
-            try self.ensureLoadedTape(slot, row.barcode);
-            try self.backend.erase();
-            const header = try format.encodeHeader(gpa, .{
-                .tape_uuid = uuid,
-                .barcode = row.barcode,
-                .capacity_bytes = row.capacity_bytes,
-                .created_ns = row.created_ns,
-            });
-            defer gpa.free(header);
-            _ = try self.backend.writeRecord(header);
+    fn countChunksOnTape(self: *TapeEngine, idx: *Index, tape_id: u64) !i64 {
+        _ = self;
+        var select = try idx.db.prepare("SELECT COUNT(*) FROM chunks WHERE tape_id = ?1");
+        defer select.finalize();
+        try select.bindInt64(1, @intCast(tape_id));
+        if (!try select.step()) return error.Sqlite;
+        return select.columnInt64(0);
+    }
+
+    fn ensureNoLiveExtentsOnTape(self: *TapeEngine, idx: *Index, tape_id: u64) !void {
+        _ = self;
+        var select = try idx.db.prepare(
+            \\SELECT COUNT(*)
+            \\FROM extents e
+            \\JOIN chunks c ON c.id = e.chunk_id
+            \\JOIN versions v ON v.id = e.version_id
+            \\WHERE c.tape_id = ?1 AND v.state != 3
+        );
+        defer select.finalize();
+        try select.bindInt64(1, @intCast(tape_id));
+        if (!try select.step()) return error.Sqlite;
+        if (select.columnInt64(0) != 0) return error.TapeHasLiveData;
+    }
+
+    fn validateLoadedTapeIdentity(
+        self: *TapeEngine,
+        idx: *Index,
+        tape_id: u64,
+        expected_barcode: []const u8,
+    ) !void {
+        return self.validateLoadedTapeIdentityInner(idx, tape_id, expected_barcode, false);
+    }
+
+    fn validateLoadedTapeIdentityInner(
+        self: *TapeEngine,
+        idx: *Index,
+        tape_id: u64,
+        expected_barcode: []const u8,
+        allow_erased: bool,
+    ) !void {
+        var select = try idx.db.prepare("SELECT tape_uuid FROM tapes WHERE id = ?1");
+        defer select.finalize();
+        try select.bindInt64(1, @intCast(tape_id));
+        if (!try select.step()) return error.TapeNotFound;
+        if (select.columnIsNull(0)) return error.TapeIdentityMismatch;
+        const blob = select.columnBlob(0);
+        if (blob.len != 16) return error.TapeIdentityMismatch;
+        var expected_uuid: [16]u8 = undefined;
+        @memcpy(&expected_uuid, blob);
+
+        const record = self.backend.readRecordAt(self.gpa, 0) catch |err| switch (err) {
+            error.RecordNotFound => {
+                if (allow_erased) return;
+                return error.TapeIdentityMismatch;
+            },
+            else => return err,
+        };
+        defer self.gpa.free(record);
+        const header = format.decodeHeader(record) catch return error.TapeIdentityMismatch;
+        if (!std.mem.eql(u8, header.barcode, expected_barcode)) return error.TapeIdentityMismatch;
+        if (!std.mem.eql(u8, &header.tape_uuid, &expected_uuid)) return error.TapeIdentityMismatch;
+    }
+
+    fn verifyReclaimDestination(self: *TapeEngine, chunks: []const NewChunk) !void {
+        for (chunks) |chunk| {
+            const record = try self.backend.readRecordAt(self.gpa, chunk.tape_offset);
+            defer self.gpa.free(record);
+            const decoded = format.decodeChunkRecord(record) catch return error.InvalidRecord;
+            if (decoded.seq != chunk.seq) return error.ChecksumMismatch;
+            if (decoded.payload.len != chunk.payload_len) return error.ChecksumMismatch;
+            const hash = format.payloadHash(decoded.payload);
+            if (!std.mem.eql(u8, &hash, &chunk.checksum)) return error.ChecksumMismatch;
         }
+    }
+
+    fn finishReclaimCleanup(
+        self: *TapeEngine,
+        idx: *Index,
+        tape_id: u64,
+        now_ns: i64,
+    ) !void {
+        const gpa = self.gpa;
+        const row = try loadReclaimRow(gpa, idx, tape_id);
+        defer gpa.free(row.barcode);
+        if (row.state != .reclaiming) return error.InvalidState;
+        if (row.slot == null) return error.TapeMissing;
+        const uuid = row.tape_uuid orelse return error.InvalidState;
+        const slot = row.slot.?;
+        const header_len: u64 = @intCast(format.headerRecordLen(row.barcode.len));
+        if (row.capacity_bytes < header_len) return error.TapeTooSmall;
+        const header = try format.encodeHeader(gpa, .{
+            .tape_uuid = uuid,
+            .barcode = row.barcode,
+            .capacity_bytes = row.capacity_bytes,
+            .created_ns = row.created_ns,
+        });
+        defer gpa.free(header);
+
+        try self.ensureLoadedTape(slot, row.barcode);
+        // A previous cleanup attempt may have erased the source before its
+        // header rewrite failed, so a missing header is allowed here; a
+        // present header must still match the indexed identity.
+        try self.validateLoadedTapeIdentityInner(idx, tape_id, row.barcode, true);
+        try self.ensureNoLiveExtentsOnTape(idx, tape_id);
+        try self.backend.erase();
+        _ = try self.backend.writeRecord(header);
+        try self.backend.sync();
+
+        try idx.db.begin();
+        errdefer idx.db.rollback();
+        {
+            var update = try idx.db.prepare(
+                \\UPDATE tapes
+                \\SET state = ?2, next_seq = 1, state_before_missing = NULL, updated_ns = ?3
+                \\WHERE id = ?1 AND state = ?4
+            );
+            defer update.finalize();
+            try update.bindInt64(1, @intCast(tape_id));
+            try update.bindInt64(2, @intCast(@backingInt(types.TapeState.blank)));
+            try update.bindInt64(3, now_ns);
+            try update.bindInt64(4, @intCast(@backingInt(types.TapeState.reclaiming)));
+            if (try update.step()) return error.Sqlite;
+            if (idx.db.changes() != 1) return error.TapeNotFound;
+        }
+        try idx.db.commit();
     }
 
     fn ensureLoadedTape(self: *TapeEngine, slot: u32, expected_barcode: []const u8) !void {
@@ -1112,6 +1257,7 @@ pub const TapeEngine = struct {
         if (!present) return error.TapeMissing;
         if (inv.loaded_slot) |loaded| {
             if (loaded == slot) return;
+            try self.backend.sync();
             try self.backend.unload();
         }
         self.backend.load(slot) catch |err| switch (err) {
@@ -1227,6 +1373,112 @@ const DestTape = struct {
     slot: u32,
     next_seq: u64,
 };
+
+fn loadReclaimRow(gpa: std.mem.Allocator, idx: *Index, tape_id: u64) !ReclaimRow {
+    var select = try idx.db.prepare(
+        \\SELECT barcode, tape_uuid, state, capacity_bytes, slot, next_seq, created_ns
+        \\FROM tapes WHERE id = ?1
+    );
+    defer select.finalize();
+    try select.bindInt64(1, @intCast(tape_id));
+    if (!try select.step()) return error.TapeNotFound;
+    const barcode = try gpa.dupe(u8, select.columnText(0));
+    errdefer gpa.free(barcode);
+    const uuid: ?[16]u8 = blk: {
+        if (select.columnIsNull(1)) break :blk null;
+        const blob = select.columnBlob(1);
+        if (blob.len != 16) break :blk null;
+        var parsed: [16]u8 = undefined;
+        @memcpy(&parsed, blob);
+        break :blk parsed;
+    };
+    return .{
+        .barcode = barcode,
+        .tape_uuid = uuid,
+        .state = try stateFromInt(select.columnInt64(2)),
+        .capacity_bytes = @intCast(select.columnInt64(3)),
+        .slot = if (select.columnIsNull(4)) null else @intCast(select.columnInt64(4)),
+        .next_seq = @intCast(select.columnInt64(5)),
+        .created_ns = select.columnInt64(6),
+    };
+}
+
+fn initPendingMetaKey(tape_id: u64, buf: *[64]u8) ![]const u8 {
+    return try std.fmt.bufPrint(buf, "tape_init_pending_{d}", .{tape_id});
+}
+
+fn uuidToHex(uuid: [16]u8, out: *[32]u8) []const u8 {
+    const digits = "0123456789abcdef";
+    for (uuid, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0x0f];
+    }
+    return out[0..];
+}
+
+fn hexToUuid(text: []const u8) ?[16]u8 {
+    if (text.len != 32) return null;
+    var out: [16]u8 = undefined;
+    for (&out, 0..) |*b, i| {
+        const hi = std.fmt.charToDigit(text[i * 2], 16) catch return null;
+        const lo = std.fmt.charToDigit(text[i * 2 + 1], 16) catch return null;
+        b.* = @intCast((hi << 4) | lo);
+    }
+    return out;
+}
+
+fn loadPendingInitUuid(idx: *Index, key: []const u8) !?[16]u8 {
+    var stmt = try idx.db.prepare("SELECT value FROM meta WHERE key = ?1");
+    defer stmt.finalize();
+    try stmt.bindText(1, key);
+    if (!try stmt.step()) return null;
+    return hexToUuid(stmt.columnText(0));
+}
+
+fn setPendingInitUuid(idx: *Index, key: []const u8, uuid: [16]u8) !void {
+    var hex_buf: [32]u8 = undefined;
+    const hex = uuidToHex(uuid, &hex_buf);
+    try idx.db.begin();
+    errdefer idx.db.rollback();
+    var stmt = try idx.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)");
+    defer stmt.finalize();
+    try stmt.bindText(1, key);
+    try stmt.bindText(2, hex);
+    if (try stmt.step()) return error.Sqlite;
+    try idx.db.commit();
+}
+
+fn deletePendingInitUuidTx(idx: *Index, key: []const u8) !void {
+    var stmt = try idx.db.prepare("DELETE FROM meta WHERE key = ?1");
+    defer stmt.finalize();
+    try stmt.bindText(1, key);
+    if (try stmt.step()) return error.Sqlite;
+}
+
+fn versionMaxExtentEnd(idx: *Index, version_id: u64) !u64 {
+    var stmt = try idx.db.prepare(
+        "SELECT COALESCE(MAX(logical_offset + length), 0) FROM extents WHERE version_id = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bindInt64(1, @intCast(version_id));
+    if (!try stmt.step()) return error.Sqlite;
+    return @intCast(stmt.columnInt64(0));
+}
+
+fn deleteTapeChunkRows(idx: *Index, old_chunk_ids: []const u64) !void {
+    for (old_chunk_ids) |old_id| {
+        var del_ext = try idx.db.prepare("DELETE FROM extents WHERE chunk_id = ?1");
+        defer del_ext.finalize();
+        try del_ext.bindInt64(1, @intCast(old_id));
+        if (try del_ext.step()) return error.Sqlite;
+    }
+    for (old_chunk_ids) |old_id| {
+        var del_chunk = try idx.db.prepare("DELETE FROM chunks WHERE id = ?1");
+        defer del_chunk.finalize();
+        try del_chunk.bindInt64(1, @intCast(old_id));
+        if (try del_chunk.step()) return error.Sqlite;
+    }
+}
 
 fn restoreReclaimState(idx: *Index, tape_id: u64, previous_state: types.TapeState, now_ns: i64) void {
     var update = idx.db.prepare(
@@ -2091,6 +2343,718 @@ test "seal: skips inodes with open handles until closed" {
     try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
 }
 
+test "reclaim: unavailable destination defers without erasing source" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const a_bytes: [40]u8 = @splat('A');
+    const b_bytes: [40]u8 = @splat('B');
+    const fa = try sealTestWriteFile(&env.core, "a", &a_bytes, 2_000);
+    const fb = try sealTestWriteFile(&env.core, "b", &b_bytes, 2_000);
+    const va = fa.current_version_id.?;
+    _ = fb.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try env.core.unlink(global_types.ROOT_ID, "b", 3_000);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    // Failed destination load must not authorize an erase of the source.
+    env.emu.resetCounters();
+    env.emu.failNextLoad();
+    try std.testing.expectError(
+        error.ReclaimDeferred,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 80), infos[0].used_bytes);
+        try std.testing.expectEqual(@as(u64, 40), infos[0].live_bytes);
+    }
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+    try std.testing.expectEqual(@as(i64, 1), try reclaimTestVersionExtentCount(&env.core.index, va));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+
+    // Failed capacity query is equally non-destructive.
+    env.emu.resetCounters();
+    env.emu.failNextRemaining();
+    try std.testing.expectError(
+        error.ReclaimDeferred,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_100),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+
+    // A present-but-mismatched destination header is rejected before use.
+    {
+        var tape_file = try env.emu.dir.openFile(std.testing.io, "slot-2.tape", .{ .mode = .read_write });
+        defer tape_file.close(std.testing.io);
+        var byte: [1]u8 = undefined;
+        const got = try tape_file.readPositionalAll(std.testing.io, &byte, 4 + 12);
+        try std.testing.expectEqual(@as(usize, 1), got);
+        byte[0] ^= 0xff;
+        try tape_file.writePositionalAll(std.testing.io, &byte, 4 + 12);
+    }
+    env.emu.resetCounters();
+    try std.testing.expectError(
+        error.ReclaimDeferred,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_200),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+
+    // Source records remain untouched and live data is still recallable.
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 5_000);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.staging.readAt(va, 0, &buf));
+    try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
+}
+
+test "reclaim: destination write and sync failures preserve source and allow retry" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const a_bytes: [40]u8 = @splat('A');
+    const b_bytes: [40]u8 = @splat('B');
+    const fa = try sealTestWriteFile(&env.core, "a", &a_bytes, 2_000);
+    _ = try sealTestWriteFile(&env.core, "b", &b_bytes, 2_000);
+    const va = fa.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try env.core.unlink(global_types.ROOT_ID, "b", 3_000);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    // Destination data write failure before commit.
+    env.emu.resetCounters();
+    env.emu.failNextWrites(1);
+    try std.testing.expectError(
+        error.WriteFailed,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 80), infos[0].used_bytes);
+        try std.testing.expectEqual(@as(u64, 40), infos[0].live_bytes);
+        try std.testing.expectEqual(types.TapeState.blank, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 0), infos[1].used_bytes);
+    }
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 2"));
+    try std.testing.expectEqual(@as(i64, 1), try reclaimTestVersionExtentCount(&env.core.index, va));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+
+    // Destination sync failure before commit: source maps stay intact.
+    env.emu.resetCounters();
+    env.emu.failSyncAt(3);
+    try std.testing.expectError(
+        error.SyncFailed,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_100),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.blank, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 0), infos[1].used_bytes);
+    }
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 2"));
+    try std.testing.expectEqual(@as(i64, 1), try reclaimTestVersionExtentCount(&env.core.index, va));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+
+    // Once the destination is writable and syncable, the retry succeeds.
+    try env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_200);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 40), infos[1].live_bytes);
+    }
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 5_000);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.staging.readAt(va, 0, &buf));
+    try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
+}
+
+test "reclaim: failed commit preserves source mappings and live data" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const a_bytes: [40]u8 = @splat('A');
+    const b_bytes: [40]u8 = @splat('B');
+    const fa = try sealTestWriteFile(&env.core, "a", &a_bytes, 2_000);
+    _ = try sealTestWriteFile(&env.core, "b", &b_bytes, 2_000);
+    const va = fa.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try env.core.unlink(global_types.ROOT_ID, "b", 3_000);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    try env.core.index.db.exec(
+        "CREATE TRIGGER fail_reclaim_chunk BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT, 'fail'); END",
+    );
+    try std.testing.expectError(
+        error.Constraint,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 2"));
+    try std.testing.expectEqual(@as(i64, 1), try reclaimTestVersionExtentCount(&env.core.index, va));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.blank, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 40), infos[0].live_bytes);
+    }
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 4_500);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.staging.readAt(va, 0, &buf));
+    try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
+
+    try env.core.index.db.exec("DROP TRIGGER fail_reclaim_chunk");
+    try env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_600);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+    }
+}
+
+test "reclaim: post-commit erase failure leaves source reclaiming and resumable" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const a_bytes: [40]u8 = @splat('A');
+    const b_bytes: [40]u8 = @splat('B');
+    const fa = try sealTestWriteFile(&env.core, "a", &a_bytes, 2_000);
+    _ = try sealTestWriteFile(&env.core, "b", &b_bytes, 2_000);
+    const va = fa.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try env.core.unlink(global_types.ROOT_ID, "b", 3_000);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    env.emu.resetCounters();
+    env.emu.failNextErases(1);
+    try std.testing.expectError(
+        error.EraseFailed,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    try std.testing.expectEqual(@as(u64, 1), env.emu.erase_calls);
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 2"));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        // Source is not blank/reusable yet; live mapping already moved to T2.
+        try std.testing.expectEqual(types.TapeState.reclaiming, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 40), infos[1].live_bytes);
+    }
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 4_200);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.staging.readAt(va, 0, &buf));
+    try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
+
+    // Recovery finishes the erase/header/sync cleanup.
+    try std.testing.expectEqual(@as(usize, 1), try env.engine.recoverReclaiming(&env.core.index, 4_500));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 1), infos[0].next_seq);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try env.engine.recoverReclaiming(&env.core.index, 4_600));
+}
+
+test "reclaim: post-commit header failure resumes cleanup after erase" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const a_bytes: [40]u8 = @splat('A');
+    const b_bytes: [40]u8 = @splat('B');
+    const fa = try sealTestWriteFile(&env.core, "a", &a_bytes, 2_000);
+    _ = try sealTestWriteFile(&env.core, "b", &b_bytes, 2_000);
+    const va = fa.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try env.core.unlink(global_types.ROOT_ID, "b", 3_000);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
+
+    env.emu.resetCounters();
+    // Write 1 is the destination chunk record; write 2 is the source cleanup header.
+    env.emu.failWriteAt(2);
+    try std.testing.expectError(
+        error.WriteFailed,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.reclaiming, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+    }
+    try std.testing.expectError(
+        error.RecordNotFound,
+        env.emu.backend().readRecordAt(alloc, 0),
+    );
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 4_200);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), try env.core.staging.readAt(va, 0, &buf));
+    try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
+
+    try std.testing.expectEqual(@as(usize, 1), try env.engine.recoverReclaiming(&env.core.index, 4_500));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+    }
+}
+
+test "seal: sync failure preserves staging and index; retry succeeds" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    const f = try sealTestWriteFile(&env.core, "a", "abcdef", 2_000);
+    const vid = f.current_version_id.?;
+
+    env.emu.resetCounters();
+    env.emu.failNextSyncs(1);
+    try std.testing.expectError(
+        error.SyncFailed,
+        env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    {
+        const info = try namespace.getVersionInfo(&env.core.index, vid);
+        try std.testing.expectEqual(global_types.VersionState.staged, info.state);
+        try std.testing.expect(info.staged_copy);
+        try std.testing.expectEqual(@as(u64, 6), try env.core.staging.size(vid));
+    }
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents"));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 1), infos[0].next_seq);
+    }
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 3_000, .pressure),
+    );
+    const info = try namespace.getVersionInfo(&env.core.index, vid);
+    try std.testing.expectEqual(global_types.VersionState.archived, info.state);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+}
+
+test "seal: rollover sync failure happens before changing media" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 32,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    // Fill 10 chunks (880 record bytes) on T1, leaving only 40 payload bytes
+    // free so the next chunk requires a rollover to T2.
+    const prefill: [320]u8 = @splat('P');
+    const prefill_file = try sealTestWriteFile(&env.core, "prefill", &prefill, 1_600);
+    const prefill_vid = prefill_file.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 1_700, .pressure),
+    );
+    try std.testing.expectEqual(@as(i64, 10), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks WHERE tape_id = 1"));
+
+    const f = try sealTestWriteFile(&env.core, "big", "abcdefghij", 2_000);
+    const vid = f.current_version_id.?;
+    env.emu.resetCounters();
+    env.emu.failNextSyncs(1);
+    try std.testing.expectError(
+        error.SyncFailed,
+        env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    // Sync failed before T1 was unloaded or T2 loaded; no new chunk committed.
+    try std.testing.expectEqual(@as(?u32, 1), env.emu.loaded_slot);
+    try std.testing.expectEqual(@as(i64, 10), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+    try std.testing.expectEqual(@as(i64, 10), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents"));
+    try std.testing.expectEqual(@as(u64, 10), try env.core.staging.size(vid));
+    try std.testing.expectEqual(global_types.VersionState.staged, (try namespace.getVersionInfo(&env.core.index, vid)).state);
+    try std.testing.expectEqual(global_types.VersionState.archived, (try namespace.getVersionInfo(&env.core.index, prefill_vid)).state);
+
+    // Retry flushes T1, rolls to T2, and preserves prior T1 data.
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 3_000, .pressure),
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+        try std.testing.expectEqual(@as(u64, 10), infos[1].used_bytes);
+    }
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, prefill_vid, 4_000);
+    try std.testing.expectEqual(@as(u64, 320), try env.core.staging.size(prefill_vid));
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_100);
+    var buf: [10]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 10), try env.core.staging.readAt(vid, 0, &buf));
+    try std.testing.expectEqualStrings("abcdefghij", &buf);
+}
+
+test "initializeTape: capacity query failure never erases; sync failure preserves index" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{}, 1_000, 1_000_000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+
+    env.emu.resetCounters();
+    env.emu.failNextCapacity();
+    try std.testing.expectError(
+        error.ReadFailed,
+        env.engine.initializeTape(&env.core.index, "T1", 1_500),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.unformatted, infos[0].state);
+        try std.testing.expect(infos[0].tape_uuid == null);
+    }
+
+    env.emu.resetCounters();
+    env.emu.failNextSyncs(1);
+    try std.testing.expectError(
+        error.SyncFailed,
+        env.engine.initializeTape(&env.core.index, "T1", 1_600),
+    );
+    try std.testing.expectEqual(@as(u64, 1), env.emu.erase_calls);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.unformatted, infos[0].state);
+        try std.testing.expect(infos[0].tape_uuid == null);
+    }
+    // A second failed attempt (erase failure) must not overwrite the pending
+    // identity and wedge the media header from attempt 1.
+    env.emu.failNextErases(1);
+    try std.testing.expectError(
+        error.EraseFailed,
+        env.engine.initializeTape(&env.core.index, "T1", 1_625),
+    );
+    // Retrying after failed sync + failed erase recognizes its pending identity.
+    try env.engine.initializeTape(&env.core.index, "T1", 1_650);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expect(infos[0].tape_uuid != null);
+    }
+    // A failed index commit after the header write must also be retryable.
+    try env.core.index.db.exec("CREATE TRIGGER fail_init_update BEFORE UPDATE ON tapes BEGIN SELECT RAISE(ABORT, 'fail'); END");
+    try std.testing.expectError(
+        error.Constraint,
+        env.engine.initializeTape(&env.core.index, "T1", 1_700),
+    );
+    try env.core.index.db.exec("DROP TRIGGER fail_init_update");
+    try env.engine.initializeTape(&env.core.index, "T1", 1_750);
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+        try std.testing.expect(infos[0].tape_uuid != null);
+    }
+}
+
+test "reclaim: missing UUID preflight refuses before mutation" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{ .chunk_target_bytes = 1024, .staging_low_watermark_bytes = 0 }, 1_000, 1_000_000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_100);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_100);
+    _ = try sealTestWriteFile(&env.core, "a", "abc", 1_200);
+    _ = try env.engine.sealEligible(&env.core.index, &env.core.staging, 1_200, .pressure);
+    try env.core.index.db.exec("UPDATE tapes SET state = 4, tape_uuid = NULL WHERE id = 1");
+    const chunks_before = try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks");
+    env.emu.resetCounters();
+    try std.testing.expectError(
+        error.InvalidState,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 2_000),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(@as(u64, 0), env.emu.write_calls);
+    try std.testing.expectEqual(chunks_before, try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+    }
+}
+
+test "initializeTape: refuses live open-unlinked, spanning, and dead-only rules" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 4,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 198);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    // A live version spanning both tapes blocks reinitializing either cartridge.
+    const span = try sealTestWriteFile(&env.core, "span", "abcdefghij", 2_000);
+    _ = span;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    const extents_before = try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents");
+    env.emu.resetCounters();
+    try std.testing.expectError(
+        error.TapeHasLiveData,
+        env.engine.initializeTapeById(&env.core.index, 1, 3_000),
+    );
+    try std.testing.expectError(
+        error.TapeHasLiveData,
+        env.engine.initializeTapeById(&env.core.index, 2, 3_000),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(extents_before, try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents"));
+    {
+        const infos = try env.engine.listTapes(&env.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(types.TapeState.active, infos[1].state);
+    }
+
+    var paths2 = try TestPaths.init(alloc);
+    defer paths2.deinit();
+    const one = [_]?[]const u8{"T1"};
+    var env2 = try SealTestEnv.init(&paths2, &one, .{
+        .chunk_target_bytes = 64,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env2.deinit();
+    try env2.engine.scanInventory(&env2.core.index, 1_000);
+    try env2.engine.initializeTape(&env2.core.index, "T1", 1_500);
+    const f = try sealTestWriteFile(&env2.core, "open", "live", 2_000);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env2.engine.sealEligible(&env2.core.index, &env2.core.staging, 2_500, .pressure),
+    );
+    const h = try env2.core.openHandle(f.id, 0);
+    try env2.core.unlink(global_types.ROOT_ID, "open", 3_000);
+    env2.emu.resetCounters();
+    try std.testing.expectError(
+        error.TapeHasLiveData,
+        env2.engine.initializeTapeById(&env2.core.index, 1, 3_100),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env2.emu.erase_calls);
+    try env2.core.closeHandle(h, 3_200);
+
+    // Once the unlinked version is dead, dead-only reinitialization is allowed.
+    try env2.engine.initializeTapeById(&env2.core.index, 1, 3_300);
+    try std.testing.expectEqual(@as(u64, 1), env2.emu.erase_calls);
+    try std.testing.expectEqual(@as(i64, 0), try sealTestCount(&env2.core.index, "SELECT COUNT(*) FROM chunks"));
+    {
+        const infos = try env2.engine.listTapes(&env2.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.blank, infos[0].state);
+    }
+}
+
+test "initializeTape: validates identity and refuses unknown prewritten media" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{}, 1_000, 1_000_000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+
+    // Truly blank unformatted media is allowed.
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    // Reinitializing known media whose header still matches is allowed.
+    env.emu.resetCounters();
+    try env.engine.initializeTape(&env.core.index, "T1", 1_600);
+    try std.testing.expectEqual(@as(u64, 1), env.emu.erase_calls);
+
+    // Corrupt the on-media identity; initialization must fail closed.
+    {
+        var tape_file = try env.emu.dir.openFile(std.testing.io, "slot-1.tape", .{ .mode = .read_write });
+        defer tape_file.close(std.testing.io);
+        var byte: [1]u8 = undefined;
+        _ = try tape_file.readPositionalAll(std.testing.io, &byte, 4 + 12);
+        byte[0] ^= 0xff;
+        try tape_file.writePositionalAll(std.testing.io, &byte, 4 + 12);
+    }
+    env.emu.resetCounters();
+    const extents_before = try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents");
+    try std.testing.expectError(
+        error.TapeIdentityMismatch,
+        env.engine.initializeTapeById(&env.core.index, 1, 1_700),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(extents_before, try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents"));
+
+    // Unknown prewritten media on an unformatted indexed cartridge fails closed.
+    var paths2 = try TestPaths.init(alloc);
+    defer paths2.deinit();
+    const slots2 = [_]?[]const u8{"T1"};
+    var env2 = try SealTestEnv.init(&paths2, &slots2, .{}, 1_000, 1_000_000);
+    defer env2.deinit();
+    try env2.engine.scanInventory(&env2.core.index, 1_000);
+    // Simulate prewritten media in the slot before lto_charm initialization.
+    try env2.emu.backend().load(1);
+    _ = try env2.emu.backend().writeRecord("preexisting");
+    env2.emu.resetCounters();
+    try std.testing.expectError(
+        error.TapeUnknownMedia,
+        env2.engine.initializeTapeById(&env2.core.index, 1, 1_500),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env2.emu.erase_calls);
+    {
+        const infos = try env2.engine.listTapes(&env2.core.index, alloc);
+        defer types.freeTapeInfos(alloc, infos);
+        try std.testing.expectEqual(types.TapeState.unformatted, infos[0].state);
+    }
+
+    // Unreadable existing media also fails closed without erasing.
+    var paths3 = try TestPaths.init(alloc);
+    defer paths3.deinit();
+    var env3 = try SealTestEnv.init(&paths3, &slots2, .{}, 1_000, 1_000_000);
+    defer env3.deinit();
+    try env3.engine.scanInventory(&env3.core.index, 1_000);
+    try env3.emu.backend().load(1);
+    {
+        var file = try env3.emu.dir.createFile(std.testing.io, "slot-1.tape", .{ .truncate = true, .read = true });
+        defer file.close(std.testing.io);
+        const raw = [_]u8{ 10, 0, 0, 0, 'a', 'b' };
+        try file.writePositionalAll(std.testing.io, &raw, 0);
+    }
+    env3.emu.resetCounters();
+    try std.testing.expectError(
+        error.CorruptRecord,
+        env3.engine.initializeTapeById(&env3.core.index, 1, 1_500),
+    );
+    try std.testing.expectEqual(@as(u64, 0), env3.emu.erase_calls);
+}
+
 const TestPaths = struct {
     alloc: std.mem.Allocator,
     tmp: std.testing.TmpDir,
@@ -2459,6 +3423,110 @@ test "engine: reinitializing a tape clears old chunks and extents" {
     try std.testing.expectEqual(@as(u64, 1), after[0].next_seq);
     try std.testing.expectEqual(@as(i64, 3_000), after[0].created_ns);
     try std.testing.expectEqual(@as(i64, 3_000), after[0].updated_ns);
+}
+
+test "recall: groups extents by chunk, reads each record once, and handles interleaved offsets" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{"T1"};
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 64 * 1024,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 1_000_000);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+
+    // 128 KiB logical file with 16 nonzero 4 KiB blocks at interleaved
+    // offsets; the 16 nonzero blocks pack into exactly one 64 KiB chunk.
+    const size: usize = 128 * 1024;
+    const data = try alloc.alloc(u8, size);
+    defer alloc.free(data);
+    @memset(data, 0);
+    var block: usize = 0;
+    while (block < 32) : (block += 1) {
+        if (block % 2 == 1) continue;
+        const start = block * 4096;
+        for (data[start .. start + 4096], 0..) |*b, i| b.* = @intCast((i + block) % 251 + 1);
+    }
+    const f = try sealTestWriteFile(&env.core, "sparsefile", data, 2_000);
+    const vid = f.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try std.testing.expectEqual(@as(i64, 16), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM extents"));
+    try std.testing.expectEqual(@as(i64, 1), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+
+    env.emu.resetCounters();
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000);
+    try std.testing.expectEqual(@as(u64, 1), env.emu.read_calls);
+    try std.testing.expectEqual(@as(u64, size), try env.core.staging.size(vid));
+    const out = try alloc.alloc(u8, size);
+    defer alloc.free(out);
+    try std.testing.expectEqual(@as(usize, size), try env.core.staging.readAt(vid, 0, out));
+    try std.testing.expectEqualSlices(u8, data, out);
+}
+
+test "recall: multiple cartridges read once per chunk and corruption never publishes a partial copy" {
+    const alloc = std.testing.allocator;
+    var paths = try TestPaths.init(alloc);
+    defer paths.deinit();
+
+    const slots = [_]?[]const u8{ "T1", "T2" };
+    var env = try SealTestEnv.init(&paths, &slots, .{
+        .chunk_target_bytes = 4,
+        .staging_low_watermark_bytes = 0,
+    }, 1_000, 198);
+    defer env.deinit();
+    try env.engine.scanInventory(&env.core.index, 1_000);
+    try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    try env.engine.initializeTape(&env.core.index, "T2", 1_500);
+
+    const f = try sealTestWriteFile(&env.core, "big", "abcdefghij", 2_000);
+    const vid = f.current_version_id.?;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 2_500, .pressure),
+    );
+    try std.testing.expectEqual(@as(i64, 3), try sealTestCount(&env.core.index, "SELECT COUNT(*) FROM chunks"));
+
+    env.emu.resetCounters();
+    try env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 3_000);
+    try std.testing.expectEqual(@as(u64, 3), env.emu.read_calls);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 10), try env.core.staging.readAt(vid, 0, buf[0..10]));
+    try std.testing.expectEqualStrings("abcdefghij", buf[0..10]);
+    try env.core.evictCleanRecall(f.id);
+
+    // Corrupt the second chunk record on T2; recall must fail and remove the
+    // partially rebuilt clean copy rather than publishing it.
+    var tape_offset: u64 = 0;
+    {
+        var stmt = try env.core.index.db.prepare("SELECT tape_offset FROM chunks WHERE seq = 1 AND tape_id = 2");
+        defer stmt.finalize();
+        try std.testing.expectEqual(true, try stmt.step());
+        tape_offset = @intCast(stmt.columnInt64(0));
+    }
+    // Emulator file adds a 4-byte length prefix; chunk payload starts at 24.
+    const flip_at = tape_offset + 4 + 24;
+    {
+        var tape_file = try env.emu.dir.openFile(std.testing.io, "slot-2.tape", .{ .mode = .read_write });
+        defer tape_file.close(std.testing.io);
+        var byte: [1]u8 = undefined;
+        const got = try tape_file.readPositionalAll(std.testing.io, &byte, flip_at);
+        try std.testing.expectEqual(@as(usize, 1), got);
+        byte[0] ^= 0xff;
+        try tape_file.writePositionalAll(std.testing.io, &byte, flip_at);
+    }
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        env.engine.recallVersion(&env.core.index, &env.core.staging, vid, 4_000),
+    );
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(vid));
+    try std.testing.expect(!(try namespace.getVersionInfo(&env.core.index, vid)).staged_copy);
 }
 
 test "recall: restores archived bytes, sets staged_copy, and is idempotent" {
@@ -3072,7 +4140,7 @@ test "reclaim with another tape rewrites live extents, frees source, returns bla
     try std.testing.expectEqualSlices(u8, &a_bytes, &buf);
 }
 
-test "same-tape reclaim bridges live data through staging and returns tape active" {
+test "same-tape reclaim defers without erasing live data" {
     const alloc = std.testing.allocator;
     var paths = try TestPaths.init(alloc);
     defer paths.deinit();
@@ -3102,109 +4170,60 @@ test "same-tape reclaim bridges live data through staging and returns tape activ
 
     var t1_uuid: [16]u8 = undefined;
     var old_chunk_id: u64 = 0;
+    var old_offset: u64 = 0;
     {
         const infos = try env.engine.listTapes(&env.core.index, alloc);
         defer types.freeTapeInfos(alloc, infos);
         try std.testing.expectEqual(@as(usize, 1), infos.len);
         t1_uuid = infos[0].tape_uuid orelse return error.TestExpectedUuid;
-        try std.testing.expectEqual(types.TapeState.active, infos[0].state);
-        try std.testing.expectEqual(@as(u64, 2), infos[0].next_seq);
         try std.testing.expectEqual(@as(u64, 80), infos[0].used_bytes);
         try std.testing.expectEqual(@as(u64, 40), infos[0].live_bytes);
     }
     {
-        var stmt = try env.core.index.db.prepare("SELECT id, seq, payload_len FROM chunks");
+        var stmt = try env.core.index.db.prepare("SELECT id, tape_offset FROM chunks");
         defer stmt.finalize();
         try std.testing.expectEqual(true, try stmt.step());
         old_chunk_id = @intCast(stmt.columnInt64(0));
-        try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(1));
-        try std.testing.expectEqual(@as(i64, 80), stmt.columnInt64(2));
-        try std.testing.expectEqual(false, try stmt.step());
+        old_offset = @intCast(stmt.columnInt64(1));
     }
 
     try env.core.index.db.exec("UPDATE tapes SET state = 4 WHERE id = 1");
-    try env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000);
-
+    env.emu.resetCounters();
+    try std.testing.expectError(
+        error.ReclaimDeferred,
+        env.engine.reclaimTape(&env.core.index, &env.core.staging, 1, 4_000),
+    );
+    // No destructive I/O happened; the tape is left retryable as full/needs_reclaim.
+    try std.testing.expectEqual(@as(u64, 0), env.emu.erase_calls);
+    try std.testing.expectEqual(@as(u64, 0), env.emu.write_calls);
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
+    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
     {
         const infos = try env.engine.listTapes(&env.core.index, alloc);
         defer types.freeTapeInfos(alloc, infos);
-        try std.testing.expectEqual(@as(usize, 1), infos.len);
-        try std.testing.expectEqual(types.TapeState.active, infos[0].state);
-        try std.testing.expectEqual(@as(u64, 40), infos[0].used_bytes);
+        try std.testing.expectEqual(types.TapeState.full, infos[0].state);
+        try std.testing.expectEqual(@as(u64, 80), infos[0].used_bytes);
         try std.testing.expectEqual(@as(u64, 40), infos[0].live_bytes);
-        try std.testing.expectEqual(@as(u64, 0), infos[0].dead_bytes);
-        try std.testing.expectEqual(@as(u64, 3), infos[0].next_seq);
-        try std.testing.expectEqual(@as(i64, 4_000), infos[0].updated_ns);
+        try std.testing.expectEqual(@as(u64, 2), infos[0].next_seq);
         try std.testing.expectEqual(t1_uuid, infos[0].tape_uuid orelse return error.TestExpectedUuid);
     }
-
-    var new_chunk_id: u64 = 0;
-    var new_tape_offset: u64 = 0;
     {
-        var stmt = try env.core.index.db.prepare(
-            "SELECT id, tape_id, seq, tape_offset, payload_len, checksum FROM chunks",
-        );
+        var stmt = try env.core.index.db.prepare("SELECT id, tape_id, seq, tape_offset FROM chunks");
         defer stmt.finalize();
         try std.testing.expectEqual(true, try stmt.step());
-        new_chunk_id = @intCast(stmt.columnInt64(0));
-        try std.testing.expect(new_chunk_id != old_chunk_id);
+        try std.testing.expectEqual(@as(i64, @intCast(old_chunk_id)), stmt.columnInt64(0));
         try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(1));
-        try std.testing.expectEqual(@as(i64, 2), stmt.columnInt64(2));
-        new_tape_offset = @intCast(stmt.columnInt64(3));
-        try std.testing.expectEqual(@as(u64, 4 + format.headerRecordLen(2)), new_tape_offset);
-        try std.testing.expectEqual(@as(i64, 40), stmt.columnInt64(4));
-        const expected_hash = format.payloadHash(&a_bytes);
-        try std.testing.expectEqualSlices(u8, &expected_hash, stmt.columnBlob(5));
-        try std.testing.expectEqual(false, try stmt.step());
-    }
-    {
-        var stmt = try env.core.index.db.prepare("SELECT COUNT(*) FROM chunks WHERE id = ?1");
-        defer stmt.finalize();
-        try stmt.bindInt64(1, @intCast(old_chunk_id));
-        try std.testing.expectEqual(true, try stmt.step());
-        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
-    }
-    {
-        var stmt = try env.core.index.db.prepare(
-            "SELECT version_id, logical_offset, length, chunk_id, chunk_offset FROM extents ORDER BY id",
-        );
-        defer stmt.finalize();
-        try std.testing.expectEqual(true, try stmt.step());
-        try std.testing.expectEqual(@as(i64, @intCast(va)), stmt.columnInt64(0));
-        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(1));
-        try std.testing.expectEqual(@as(i64, 40), stmt.columnInt64(2));
-        try std.testing.expectEqual(@as(i64, @intCast(new_chunk_id)), stmt.columnInt64(3));
-        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(4));
+        try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(2));
+        try std.testing.expectEqual(@as(i64, @intCast(old_offset)), stmt.columnInt64(3));
         try std.testing.expectEqual(false, try stmt.step());
     }
     try std.testing.expectEqual(
         global_types.VersionState.dead,
         (try namespace.getVersionInfo(&env.core.index, vb)).state,
     );
-    try std.testing.expectEqual(@as(i64, 0), try reclaimTestVersionExtentCount(&env.core.index, vb));
-    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.size(SCRATCH_ID_BASE + 1));
-    try std.testing.expectEqual(@as(u64, 0), try env.core.staging.usageBytes());
+    try std.testing.expectEqual(@as(i64, 1), try reclaimTestVersionExtentCount(&env.core.index, va));
 
-    {
-        const rec0 = try env.emu.backend().readRecordAt(alloc, 0);
-        defer alloc.free(rec0);
-        const decoded = try format.decodeHeader(rec0);
-        try std.testing.expectEqual(t1_uuid, decoded.tape_uuid);
-        try std.testing.expectEqualStrings("T1", decoded.barcode);
-        try std.testing.expectEqual(@as(u64, 1_000_000), decoded.capacity_bytes);
-        try std.testing.expectEqual(@as(i64, 1_500), decoded.created_ns);
-
-        const rec = try env.emu.backend().readRecordAt(alloc, new_tape_offset);
-        defer alloc.free(rec);
-        const chunk = try format.decodeChunkRecord(rec);
-        try std.testing.expectEqual(@as(u64, 2), chunk.seq);
-        try std.testing.expectEqualSlices(u8, &a_bytes, chunk.payload);
-    }
-    try std.testing.expectEqual(
-        @as(u64, 1_000_000 - format.headerRecordLen(2) - format.chunkRecordLen(40)),
-        try env.emu.backend().remainingBytes(),
-    );
-
+    // Original source records remain intact and recall restores live data.
     try env.engine.recallVersion(&env.core.index, &env.core.staging, va, 5_000);
     try std.testing.expectEqual(@as(u64, 40), try env.core.staging.size(va));
     var buf: [40]u8 = undefined;
@@ -3546,6 +4565,11 @@ test "engine: recoverReclaiming resets reclaiming tapes to needs_reclaim" {
 
     try env.engine.scanInventory(&env.core.index, 1_000);
     try env.engine.initializeTape(&env.core.index, "T1", 1_500);
+    _ = try sealTestWriteFile(&env.core, "live", "abcdef", 1_600);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try env.engine.sealEligible(&env.core.index, &env.core.staging, 1_700, .pressure),
+    );
     try env.core.index.db.exec("UPDATE tapes SET state = 6 WHERE id = 1");
 
     try std.testing.expectEqual(@as(usize, 1), try env.engine.recoverReclaiming(&env.core.index, 2_000));

@@ -42,6 +42,13 @@ pub fn errorMessage(err: anyerror) []const u8 {
         error.TapeNotFound => "tape not found",
         error.TapeMissing => "tape missing",
         error.TapeUnavailable => "tape unavailable",
+        error.TapeHasLiveData => "tape still contains live data",
+        error.TapeIdentityMismatch => "tape identity mismatch",
+        error.TapeUnknownMedia => "tape contains unknown prewritten media",
+        error.ReclaimDeferred => "reclaim deferred: no independent destination tape",
+        error.StagingDataMissing => "staged data missing or truncated",
+        error.SyncFailed => "tape sync failed",
+        error.TapeTooSmall => "tape capacity too small for record",
         error.NoUsableTape => "no usable tape",
         error.NoTapeBackend => "no tape backend",
         error.JobFailed => "job failed",
@@ -529,6 +536,10 @@ pub const Api = struct {
                             .{ job_id, last_error },
                         ) catch last_error;
                         logger.write("job_failed", detail, now_ns);
+                    }
+                    if (last_error.len > 0) {
+                        const mapped = @import("../core.zig").jobErrorFromName(last_error);
+                        return mapped;
                     }
                     return error.JobFailed;
                 },
