@@ -31,8 +31,9 @@ the FUSE layer adds protocol encoding, per-request locking, and advisory locks.
   under a queue mutex/condition and handle them concurrently.
 - Replies are written to `/dev/fuse` under `write_mutex`, so reply bytes from
   different workers are never interleaved. A reply write that fails with
-  `ENODEV`/`EBADF` (kernel aborted the connection during unmount) is treated
-  as a clean shutdown; other write failures stop the server.
+  `ENODEV`/`EBADF`/`ENOENT` (kernel aborted the connection or removed the
+  request during unmount) is treated as a clean shutdown; other write failures
+  stop the server.
 - `Fs` uses Zig 0.17.1 `std.Io.Mutex`/`std.Io.Condition` (not
   `std.Thread.Mutex`/`Condition`). Every `Core` access is serialized by
   `Fs.core_mutex` (`lockCore`/`unlockCore`), acquired uncancelably via
@@ -128,7 +129,7 @@ whether the helper was used: if so it runs `fusermount3 -u <mount_point>`
 `umount2(path, MNT_DETACH)`. It then closes the `/dev/fuse` fd, frees the
 mount-point string, and resets the fields. Unmounting causes pending
 `/dev/fuse` reads to return `ENODEV`, and in-flight reply writes that race
-teardown fail with `ENODEV`/`EBADF` and are ignored.
+teardown fail with `ENODEV`/`EBADF`/`ENOENT` and are ignored.
 
 ## Node IDs, generations, and schema v3
 

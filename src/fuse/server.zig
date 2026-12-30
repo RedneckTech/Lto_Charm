@@ -173,7 +173,7 @@ fn handleRequest(pool: *Pool, request: []u8) void {
         defer pool.write_mutex.unlock(pool.io);
         writeAll(pool.fd, bytes) catch |err| switch (err) {
             // The kernel aborts the connection on unmount; replies that race
-            // with teardown fail with ENODEV/EBADF and are not fatal.
+            // with teardown fail with ENODEV/EBADF/ENOENT and are not fatal.
             error.ConnectionClosed => return,
             else => {
                 pool.recordFailure(err);
@@ -197,7 +197,7 @@ fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
                 offset += rc;
             },
             .INTR => continue,
-            .NODEV, .BADF => return error.ConnectionClosed,
+            .NODEV, .BADF, .NOENT => return error.ConnectionClosed,
             else => return error.FuseWriteFailed,
         }
     }
