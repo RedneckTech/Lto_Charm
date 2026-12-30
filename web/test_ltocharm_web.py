@@ -126,7 +126,7 @@ class FakeDaemon:
         while not self.stop_event.is_set():
             try:
                 conn, _ = self.sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -146,10 +146,8 @@ class FakeDaemon:
 
     def close(self):
         self.stop_event.set()
-        try:
+        with contextlib.suppress(OSError):
             self.sock.close()
-        except OSError:
-            pass
         self.thread.join(timeout=2.0)
         try:
             if os.path.exists(self.socket_path):
@@ -312,7 +310,7 @@ class HttpServerTests(unittest.TestCase):
             daemon.close()
 
     def test_daemon_unavailable_renders_error(self):
-        missing = "/tmp/lcw-missing-%d.sock" % os.getpid()
+        missing = f"/tmp/lcw-missing-{os.getpid()}.sock"
         try:
             if os.path.exists(missing):
                 os.unlink(missing)
@@ -438,18 +436,16 @@ ignored garbage line
     def test_main_explicit_missing_config_exits_2(self):
         missing = os.path.join(self.tmpdir, "missing.toml")
         stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            with self.assertRaises(SystemExit) as ctx:
-                ltocharm_web.main(["--config", missing])
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            ltocharm_web.main(["--config", missing])
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("error", stderr.getvalue().lower())
 
     def test_main_invalid_config_port_exits_2(self):
         bad = self._write("bad.toml", "[web]\nport = nope\n")
         stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            with self.assertRaises(SystemExit) as ctx:
-                ltocharm_web.main(["--config", bad])
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            ltocharm_web.main(["--config", bad])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_main_keyboard_interrupt_closes_server_and_returns_0(self):

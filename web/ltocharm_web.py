@@ -8,6 +8,7 @@ renders a small HTML page and a JSON status endpoint.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import json
 import os
@@ -149,7 +150,7 @@ def load_web_settings(path):
     missing and ValueError on malformed relevant lines.
     """
     result = dict(DEFAULT_SETTINGS)
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         text = handle.read()
 
     section = None
@@ -654,10 +655,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
         self.end_headers()
         if not head and body:
-            try:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
 
     def _handle_read(self, head=False):
         path = self._path_only()
@@ -814,10 +813,8 @@ def main(argv=None):
         if interrupted:
             shutdown = getattr(server, "shutdown", None)
             if callable(shutdown):
-                try:
+                with contextlib.suppress(Exception):
                     shutdown()
-                except Exception:
-                    pass
         close = getattr(server, "server_close", None)
         if callable(close):
             close()
