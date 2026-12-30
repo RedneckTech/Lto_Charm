@@ -656,10 +656,11 @@ actually execute. `LTO_CHARM_FUSE_TESTS=1` requires a usable `/dev/fuse`; on a
 host without FUSE access the gated tests skip cleanly via
 `MountUnavailable`.
 
-CI runs `zig fmt --check`, Debug and ReleaseSafe `zig build test`, Debug and
-ReleaseSafe `zig build`, the Python web tests, and `bash scripts/test_install.sh`.
-CI does not enable `LTO_CHARM_FUSE_TESTS` (no `/dev/fuse` guarantee on hosted
-runners); live hardware/NFS/Samba checks remain manual.
+CI runs formatting/linting, Debug and ReleaseSafe test suites, filtered
+storage-integrity, fault-injection, and migration gates, mounted FUSE
+integration, Python/Bash tests, security scanning, coverage, performance checks,
+and artifact builds; see [ci.md](ci.md) for the job list and local commands.
+Live hardware, NFS, and Samba checks remain manual.
 
 ## Known limitations (Phase 1E / Phase 1 appliance)
 

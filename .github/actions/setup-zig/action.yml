@@ -1,0 +1,26 @@
+name: Setup Zig
+description: Install pinned Zig 0.17.1 and optionally restore compilation caches
+
+inputs:
+  cache:
+    description: Restore and save Zig compilation caches
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Zig
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: 0.17.1
+    - name: Restore Zig caches
+      if: inputs.cache == 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cache/zig
+          .zig-cache
+        key: zig-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'vendor/**') }}
+        restore-keys: |
+          zig-${{ runner.os }}-${{ runner.arch }}-0.17.1-

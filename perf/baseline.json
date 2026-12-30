@@ -1,0 +1,8 @@
+{
+  "description": "ReleaseSafe emulator benchmark budget; thresholds are intentionally conservative for shared CI runners.",
+  "files": 200,
+  "file_size_bytes": 4096,
+  "baseline_total_ms": 406,
+  "max_total_ms": 4000,
+  "min_files_per_sec": 50
+}

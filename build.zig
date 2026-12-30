@@ -45,6 +45,119 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
 
+    const install_test_bin = b.addInstallFileWithDir(mod_tests.getEmittedBin(), .bin, "ltocharm-tests");
+    const test_bin_step = b.step("test-bin", "Build the test binary at zig-out/bin/ltocharm-tests");
+    test_bin_step.dependOn(&install_test_bin.step);
+
+    const FilteredTest = struct {
+        name: []const u8,
+        description: []const u8,
+        filters: []const []const u8,
+    };
+    const filtered_tests = [_]FilteredTest{
+        .{
+            .name = "test-integrity",
+            .description = "Run storage integrity and recovery tests",
+            .filters = &.{
+                "seal ",
+                "seal:",
+                "recall:",
+                "reclaimCandidates",
+                "reclaim with",
+                "same-tape reclaim",
+                "reclaim errors",
+                "reclaim packing",
+                "recoverReclaiming",
+                "reclaims dead",
+                "engine:",
+                "format:",
+                "jobs:",
+                "core: Phase 1B",
+                "core: reopen",
+                "core: namespace",
+                "core: runMaintenance",
+                "core: read archived",
+                "core: write and truncate",
+                "staging:",
+                "unlink:",
+                "promoteArchivedForEdit",
+                "open handles",
+                "hard links",
+                "rename:",
+                "truncate:",
+                "file I/O:",
+                "emulator: persistence",
+                "emulator: records round-trip",
+                "emulator: capacity",
+                "fuse file ops: archived read recall",
+                "scsi backend: Core seal",
+            },
+        },
+        .{
+            .name = "test-fault",
+            .description = "Run simulated tape and drive failure tests",
+            .filters = &.{
+                "fail",
+                "fails",
+                "failure",
+                "corrupt",
+                "missing",
+                "missing tape",
+                "no usable tape",
+                "TapeMissing",
+                "ChecksumMismatch",
+                "injected",
+                "drive-empty",
+                "barcode mismatch",
+                "errors restore",
+                "error mapping",
+                "capacity counts payload",
+                "load, unload",
+                "recover",
+                "restore",
+            },
+        },
+        .{
+            .name = "test-migration",
+            .description = "Run database migration and compatibility tests",
+            .filters = &.{
+                "migrates",
+                "migrat",
+                "schema v2",
+                "schema v3",
+                "index:",
+                "sqlite:",
+                "reopen preserves",
+                "rejects newer schema",
+            },
+        },
+    };
+    for (filtered_tests) |ft| {
+        const filtered = b.addTest(.{
+            .name = ft.name,
+            .root_module = mod,
+            .filters = ft.filters,
+        });
+        const run_filtered = b.addRunArtifact(filtered);
+        const step = b.step(ft.name, ft.description);
+        step.dependOn(&run_filtered.step);
+    }
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/perf.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureSqlite(b, bench_mod, target, optimize);
+    const bench_exe = b.addExecutable(.{
+        .name = "ltocharm-bench",
+        .root_module = bench_mod,
+    });
+    const install_bench = b.addInstallArtifact(bench_exe, .{});
+    const bench_step = b.step("bench", "Build the performance benchmark binary at zig-out/bin/ltocharm-bench");
+    bench_step.dependOn(&install_bench.step);
+
     const daemon_mod = b.createModule(.{
         .root_source_file = b.path("src/ltocharmd.zig"),
         .target = target,

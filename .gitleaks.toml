@@ -1,0 +1,13 @@
+title = "lto_charm gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Vendored SQLite amalgamation and build/test scratch directories"
+paths = [
+  '''^vendor/''',
+  '''^\.zig-cache/''',
+  '''^zig-out/''',
+  '''^web/__pycache__/''',
+]

@@ -1,2 +1,12 @@
 .zig-cache/
 zig-out/
+.ruff_cache/
+__pycache__/
+*.pyc
+coverage/
+dist/
+stress-logs/
+artifacts/
+fuse-tests.log
+perf-results.json
+perf-report.md

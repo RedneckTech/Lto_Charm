@@ -61,10 +61,11 @@ Repository layout:
 | `src/` | Zig core: index, namespace, staging, tape, FUSE, SCSI, appliance (config/daemon/CLI) |
 | `vendor/sqlite/` | SQLite 3.46.1 amalgamation |
 | `docs/superpowers/` | Design spec and implementation plans |
-| `docs/` | Documentation: [appliance layer](docs/appliance.md), [acceptance checklist](docs/acceptance.md), [FUSE layer](docs/fuse.md), [SCSI backend](docs/scsi.md), [real-hardware checklist](docs/hardware-checklist.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
+| `docs/` | Documentation: [CI and automation](docs/ci.md), [appliance layer](docs/appliance.md), [acceptance checklist](docs/acceptance.md), [FUSE layer](docs/fuse.md), [SCSI backend](docs/scsi.md), [real-hardware checklist](docs/hardware-checklist.md); on-disk formats: [index schema v3](docs/format/index-v3.md) ([v2](docs/format/index-v2.md), [v1](docs/format/index-v1.md)), [tape format v1](docs/format/tape-v1.md) |
 | `web/` | Plain Python 3 read-only dashboard (`ltocharm_web.py`) and tests |
 | `packaging/` | Example config and systemd units (`ltocharmd.service`, `ltocharm-web.service`) |
-| `scripts/` | Installer (`install.sh`), installer tests (`test_install.sh`), share smoke test (`share-smoke.sh`) |
+| `scripts/` | Installer (`install.sh`), installer tests (`test_install.sh`), share smoke test (`share-smoke.sh`), CI FUSE/stress/perf/release helpers |
+| `perf/` | Performance regression baseline budget (`baseline.json`) |
 
 Commands:
 
@@ -84,7 +85,9 @@ SCSI backend tests use the in-process fake SCSI library/drive (`src/scsi/fake.zi
 
 Install on a target system with `sudo scripts/install.sh` after `zig build` (it expects `/etc/lto_charm/config.toml` to be edited after the first run copies the example, and on a live root install verifies ZFS staging and installs/emits systemd, NFS, and Samba configuration). See [docs/appliance.md](docs/appliance.md) for config schema, installer flags, share setup, and limitations.
 
-CI runs the format check, Debug and ReleaseSafe test suites, Debug and ReleaseSafe binary builds, the Python web tests, and the installer/share script tests on every push and pull request. CI does not enable `LTO_CHARM_FUSE_TESTS` (no `/dev/fuse` guarantee); tests use temporary directories and the emulated/fake backends, while real SCSI hardware, NFS, and Samba acceptance are separate manual checklists.
+CI runs parallel jobs on every push and pull request: formatting/linting (Zig, ShellCheck, Ruff, actionlint), Debug tests with allocator leak checks, ReleaseSafe tests, storage integrity/recovery, simulated fault injection, database migration/compatibility, mounted FUSE integration (`LTO_CHARM_FUSE_TESTS=1` with skips treated as failures), Python/Bash tests, security scanning (zizmor, gitleaks, PR dependency review), kcov coverage, performance regression checks, and Debug/ReleaseSafe artifact builds, followed by a summary job. Test and scan logs are uploaded as artifacts, and a nightly workflow runs extended stress loops. See [docs/ci.md](docs/ci.md) for job details and local commands.
+
+CI does not cover real SCSI hardware, live NFS/Samba clients, or clean-distro installer acceptance; those remain separate manual checklists in [docs/acceptance.md](docs/acceptance.md).
 
 ## Phase 1 scope and non-goals
 
